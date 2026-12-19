@@ -118,7 +118,23 @@ def test_occupied_port_fails_before_loading_native_runtime(tmp_path, monkeypatch
     native.assert_not_called()
 
 
-def test_localhost_reserves_both_loopbacks_and_releases_them_on_failure(tmp_path, monkeypatch):
+@pytest.fixture
+def localhost_loopbacks(monkeypatch):
+    getaddrinfo = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "localhost":
+            return [
+                address
+                for loopback in ("127.0.0.1", "::1")
+                for address in getaddrinfo(loopback, port, *args, **kwargs)
+            ]
+        return getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+
+def test_localhost_reserves_both_loopbacks_and_releases_them_on_failure(tmp_path, monkeypatch, localhost_loopbacks):
     from muse_inference import runtime
 
     try:
@@ -142,7 +158,7 @@ def test_localhost_reserves_both_loopbacks_and_releases_them_on_failure(tmp_path
             pass
 
 
-def test_second_bind_failure_releases_first_listener(tmp_path, monkeypatch):
+def test_second_bind_failure_releases_first_listener(tmp_path, monkeypatch, localhost_loopbacks):
     from muse_inference import runtime
 
     try:

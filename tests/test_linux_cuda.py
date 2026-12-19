@@ -17,6 +17,42 @@ from muse_inference.config import load_settings
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize(("machine", "elf_machine", "accepted"), [
+    ("aarch64", "AArch64", True),
+    ("aarch64", "Advanced Micro Devices X86-64", False),
+    ("x86_64", "AArch64", False),
+    ("x86_64", "Advanced Micro Devices X86-64", True),
+])
+def test_elf_payload_matches_build_host(monkeypatch, machine, elf_machine, accepted):
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    module = runpy.run_path(str(ROOT / "packaging/linux.py"))
+    check = module["check_elf"]
+    monkeypatch.setitem(check.__globals__, "readelf", lambda *args: f"ELF64 {elf_machine}")
+    monkeypatch.setitem(check.__globals__, "dependencies", lambda *args, **kwargs: {})
+    if accepted:
+        check(Path("worker"))
+    else:
+        with pytest.raises(ValueError, match="Expected a"):
+            check(Path("worker"))
+
+
+def test_aarch64_build_reaches_cuda_toolchain_check(monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+    monkeypatch.setenv("MUSE_INFERENCE_NATIVE_BACKEND", "cuda")
+    build = runpy.run_path(str(ROOT / "packaging/build_native.py"))["main"]
+
+    def missing_toolchain():
+        raise RuntimeError("toolchain probe reached")
+
+    monkeypatch.setitem(build.__globals__, "cuda_compiler", missing_toolchain)
+    with pytest.raises(RuntimeError, match="toolchain probe reached"):
+        build()
+    monkeypatch.setenv("MUSE_INFERENCE_NATIVE_BACKEND", "rocm")
+    with pytest.raises(RuntimeError, match="support only CUDA"):
+        build()
+
+
 def test_cuda_compiler_rejects_mixed_toolkits_and_accepts_aliases(tmp_path, monkeypatch):
     select = runpy.run_path(str(ROOT / "packaging/build_native.py"))["cuda_compiler"]
     toolkit = tmp_path / "cuda-13.2"
@@ -169,7 +205,7 @@ def test_symbol_versions_are_checked_for_the_wheels_own_files(monkeypatch, requi
         assert check() == {}
 
 
-@pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
+@pytest.mark.skipif(platform.system() != "Linux" or platform.machine() != "x86_64", reason="x86 ELF test")
 @pytest.mark.parametrize("isa", [2, 4])
 def test_native_payload_enforces_x86_64_v2_baseline(tmp_path, isa):
     for tool in ("gcc", "readelf", "ldd"):
@@ -194,7 +230,7 @@ def test_native_payload_enforces_x86_64_v2_baseline(tmp_path, isa):
             check(binary)
 
 
-@pytest.mark.skipif(platform.system() != "Linux", reason="ELF test")
+@pytest.mark.skipif(platform.system() != "Linux" or platform.machine() != "x86_64", reason="x86 ELF test")
 @pytest.mark.parametrize(("name", "accepted"), [("libggml-cpu-haswell.so", True), ("libggml-cpu-x64.so", False)])
 def test_the_baseline_cpu_variant_keeps_to_x86_64_v2(tmp_path, name, accepted):
     # ggml falls back to the x64 variant on any x86-64 CPU; only the optimized ones may need more.

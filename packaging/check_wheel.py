@@ -20,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LINUX_TAGS = {
+    "py3-none-linux_aarch64",
     "py3-none-linux_x86_64",
     "py3-none-manylinux_2_28_x86_64",
     "py3-none-manylinux_2_34_x86_64",
@@ -282,6 +283,8 @@ for name, release in catalog.models.items():
                 check(_model_source(name, variant, servable=False), ptn if native else pte)
 if rocm and not workers:
     check(catalog.models[catalog.resolve('glimmer')].serving, ptn)
+if target == 'linux-aarch64' and installed_backend() == 'cuda' and not workers:
+    check(catalog.models[catalog.resolve('glimmer')].serving, pte)
 assert tokenizers and workers, f'No packaged model for {target}'
 """
 

@@ -23,11 +23,12 @@ from packaging.tags import mac_platforms
 
 
 @pytest.mark.parametrize("prefix", ["", "muse_inference.data/purelib/", "muse_inference.data/platlib/"])
-def test_wheel_checker_rejects_legacy_package(tmp_path, prefix):
+@pytest.mark.parametrize("architecture", ["x86_64", "aarch64"])
+def test_wheel_checker_rejects_legacy_package(tmp_path, prefix, architecture):
     root = Path(__file__).resolve().parents[1]
     metadata = tomllib.loads((root / "pyproject.toml").read_text())
     version = metadata["project"]["version"]
-    wheel = tmp_path / f"muse_inference-{version}-py3-none-linux_x86_64.whl"
+    wheel = tmp_path / f"muse_inference-{version}-py3-none-linux_{architecture}.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr(prefix + "muse_glimmer/__init__.py", "")
     check = runpy.run_path(str(root / "packaging/check_wheel.py"))["check_wheel"]
@@ -382,8 +383,8 @@ def test_version_includes_the_installed_local_label(monkeypatch, installed, expe
         importlib.reload(muse_inference)
 
 
-@pytest.mark.parametrize("backend", ["rocm", "cuda"])
-def test_the_install_check_covers_what_the_installation_serves(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize(("backend", "machine"), [("rocm", "x86_64"), ("cuda", "x86_64"), ("cuda", "aarch64")])
+def test_the_install_check_covers_what_the_installation_serves(tmp_path, monkeypatch, backend, machine):
     # The ROCm worker refuses the catalog's CUDA exports, so its check must not try them.
     if importlib.util.find_spec("muse_inference._vendor") is None:
         pytest.skip("Unstaged source checkout: the install check parses options with the staged launcher")
@@ -394,7 +395,7 @@ def test_the_install_check_covers_what_the_installation_serves(tmp_path, monkeyp
     for module in (download, glimmer, resources):
         monkeypatch.setattr(module, "installed_backend", lambda: backend)
     monkeypatch.setattr(platform, "system", lambda: "Linux")
-    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(platform, "machine", lambda: machine)
     from muse_inference.catalog import load_catalog
 
     native = tmp_path / "native"
@@ -502,7 +503,7 @@ def test_installed_package_uses_its_own_shared_resources(tmp_path, mode):
         assert description.startswith("# muse-inference\n")
         assert f"{repository}/blob/v{metadata['Version']}/docs/rocm.md#building-from-source" in description
         if platform.system() == "Linux":
-            assert wheel.name.endswith("-py3-none-linux_x86_64.whl")
+            assert wheel.name.endswith(f"-py3-none-linux_{platform.machine()}.whl")
         else:
             assert wheel.name.endswith("-py3-none-macosx_26_0_arm64.whl")
             tag = wheel.stem.rsplit("-", 1)[1]
