@@ -1,6 +1,6 @@
 # muse-inference
 
-Run Meta's Muse models on your own machine. Local inference needs no API key.
+Run Meta's Muse models, including [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-ExecuTorch), on your own machine. Local inference needs no API key.
 
 You need macOS 26.2 or newer on Apple silicon, or Linux with an NVIDIA GPU or an AMD GPU supported by ROCm 10.0. Python 3.11+.
 
@@ -54,6 +54,18 @@ muse-inference pull glimmer_1_5
 muse-inference serve
 ```
 
+On Apple silicon and CUDA, the default checkpoint is text-only. To use images, replace the `pull` command above with **one** of the following, then run `muse-inference serve`:
+
+```sh
+# Apple silicon
+muse-inference pull glimmer_1_5 --variant metal-int4-text-vision
+
+# CUDA INT4 (SM80+)
+muse-inference pull glimmer_1_5 --variant cuda-int4-text-vision
+
+# CUDA NVFP4 (SM120 only)
+muse-inference pull glimmer_1_5 --variant cuda-nvfp4-text-vision
+```
 
 ## Other setup options
 
