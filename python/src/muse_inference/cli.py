@@ -17,7 +17,7 @@ CLIENTS = ("muse", "pi", "omp", "hermes", "opencode", "open-webui")
 UNADVERTISED_SETTINGS = frozenset({
     "tokenizer", "kv_storage", "helion_kernels", "helion_attention", "device_optimized_linears", "native_device",
     "native_dflash_on_cpu", "dflash_draft", "native_dflash_stats", "native_dflash_max_verify_rows",
-    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens",
+    "native_cpu_threads", "native_kv_storage", "native_vision_ptn", "default_max_tokens", "prefix_cache_max_bytes",
 })
 
 
@@ -147,6 +147,7 @@ by the client on each request.""",
         f"0 turns it off (default: {default_value('default_max_tokens')})",
     )
     command.add_argument("--concurrency", type=int, help=f"Concurrent sessions; higher values use more memory (default: {default_value('concurrency')})")
+    command.add_argument("--prefix-cache-max-bytes", type=int, help="Persistent native checkpoint payload byte budget; 0 uses entry count only")
     command.add_argument("--prefix-cache-entries", type=int, help=f"Cached prompt prefixes; 0 disables caching (default: {default_value('prefix_cache_entries')})")
     command.add_argument(
         "--prefix-checkpoint-prompt-end",

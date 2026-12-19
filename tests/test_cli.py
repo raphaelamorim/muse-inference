@@ -685,3 +685,11 @@ def test_the_default_reply_limit_is_16384_and_can_be_turned_off():
     assert load_settings({"default_max_tokens": 0}).default_max_tokens == 0
     with pytest.raises(ValueError):
         load_settings({"default_max_tokens": -1})
+
+
+def test_native_checkpoint_budget_is_forwarded(tmp_path):
+    from muse_inference.glimmer import server_options
+
+    settings = load_settings({"prefix_cache_max_bytes": 16 << 30, "prefix_cache_entries": 1})
+    options = server_options(tmp_path / "model.pte", settings)
+    assert options[options.index("--prefix-cache-max-bytes") + 1] == str(16 << 30)

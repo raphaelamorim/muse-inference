@@ -30,6 +30,7 @@ class Settings(BaseModel):
     default_max_tokens: int = Field(default=0, ge=0)
     concurrency: int = Field(ge=1, le=64)
     prefix_cache_entries: int = Field(ge=0)
+    prefix_cache_max_bytes: int = Field(default=0, ge=0, le=(1 << 63) - 1)
     prefix_checkpoint_prompt_end: Literal["initial", "every"]
     dflash: bool
     dflash_n_draft: int = Field(ge=0)

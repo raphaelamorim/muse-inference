@@ -1,4 +1,4 @@
 [submodule "third-party/executorch"]
 	path = third-party/executorch
-	url = https://github.com/pytorch/executorch.git
-	branch = main
+	url = https://github.com/raphaelamorim/executorch.git
+	branch = native-radix-checkpoints-gb10

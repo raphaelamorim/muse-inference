@@ -1,0 +1,2289 @@
+diff --git a/backends/cuda/batching/cuda_executor.cpp b/backends/cuda/batching/cuda_executor.cpp
+index 5fa65ef..bf74782 100644
+--- a/backends/cuda/batching/cuda_executor.cpp
++++ b/backends/cuda/batching/cuda_executor.cpp
+@@ -9,0 +10 @@
++#include <executorch/backends/cuda/runtime/resume_observation.h>
+@@ -830,0 +832,4 @@ std::optional<SessionId> CudaExecutor::clone(SessionId source, Position upto) {
++std::optional<std::size_t> CudaExecutor::checkpoint_bytes(SessionId) const {
++  return kv_->checkpoint_bytes();
++}
++
+@@ -856,0 +862,4 @@ Error CudaExecutor::set_input_embedder(InputEmbedder embedder) {
++#ifdef ET_CUDA_RESUME_OBSERVATION
++thread_local TargetObserver resume_target_observer = nullptr;
++#endif
++
+@@ -972,0 +982,9 @@ bool CudaExecutor::execute_raw(
++#ifdef ET_CUDA_RESUME_OBSERVATION
++    if (resume_target_observer) {
++      resume_target_observer(
++          step,
++          {off, n, logits, taps ? &*taps : nullptr, indices},
++          method.name.c_str(),
++          slice.width);
++    }
++#endif
+@@ -1425,0 +1444,9 @@ bool CudaExecutor::execute_embeddings(
++#ifdef ET_CUDA_RESUME_OBSERVATION
++    if (resume_target_observer) {
++      resume_target_observer(
++          step,
++          {off, n, logits, taps ? &*taps : nullptr, indices},
++          kEmbeddingsMethod,
++          width);
++    }
++#endif
+diff --git a/backends/cuda/batching/cuda_executor.h b/backends/cuda/batching/cuda_executor.h
+index 0e295c8..092765d 100644
+--- a/backends/cuda/batching/cuda_executor.h
++++ b/backends/cuda/batching/cuda_executor.h
+@@ -243,0 +244,2 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
++  std::optional<std::size_t> checkpoint_bytes(
++      llm_batching::SessionId session) const override;
+diff --git a/backends/cuda/runtime/cuda_kv_cache.cpp b/backends/cuda/runtime/cuda_kv_cache.cpp
+index 56235f7..72c210f 100644
+--- a/backends/cuda/runtime/cuda_kv_cache.cpp
++++ b/backends/cuda/runtime/cuda_kv_cache.cpp
+@@ -27,0 +28 @@
++#include <executorch/backends/cuda/runtime/resume_observation.h>
+@@ -1413,0 +1415,15 @@ class CudaBatchedSequenceCache final : public cache::Cache,
++  std::optional<std::size_t> checkpoint_bytes() const override {
++    std::lock_guard<std::mutex> guard(mutex_);
++    std::size_t bytes = 0;
++    for (std::size_t i = 0; i < layer_rows_.size(); ++i) {
++      const auto rows = static_cast<std::size_t>(layer_rows_[i]);
++      const auto slot = pool_.layer_row_bytes(i);
++      if (!slot ||
++          rows > (std::numeric_limits<std::size_t>::max() - bytes) / 2 / slot) {
++        return std::nullopt;
++      }
++      bytes += 2 * rows * slot;
++    }
++    return bytes;
++  }
++
+@@ -1509,0 +1526,73 @@ class CudaBatchedSequenceCache final : public cache::Cache,
++#ifdef ET_CUDA_RESUME_OBSERVATION
++ public:
++  std::optional<ObservedKV> observe(int32_t owner) {
++    std::lock_guard<std::mutex> guard(mutex_);
++    const auto it = seqs_.find(owner);
++    if (it == seqs_.end() || inflight_width_ || !pending_owners_.empty()) {
++      return std::nullopt;
++    }
++    const auto& sequence = it->second;
++    ObservedKV out{};
++    out.owner = owner;
++    out.column = sequence.column;
++    out.columns = columns_;
++    out.max_owners = max_seqs_;
++    out.position = sequence.plan.length();
++    out.written = sequence.plan.observed_written_high_water();
++    out.capacity = cfg_.capacity;
++    out.max_write = max_write_;
++    out.invalid = sequence.invalid;
++    out.poisoned = poisoned_;
++    out.inflight_width = inflight_width_;
++    out.pending_owners = pending_owners_;
++    out.step_owners = step_seq_ids_;
++    for (const auto& [id, state] : seqs_) {
++      out.mappings.emplace_back(id, state.column);
++    }
++    if (!pool_.allocated()) {
++      return out;
++    }
++    const auto device = CUDAGuard::create(pool_.device());
++    if (!device.ok() || pool_.synchronize() != Error::Ok) {
++      return std::nullopt;
++    }
++    for (size_t i = 0; i < geometry_.layers.size(); ++i) {
++      const auto& geometry = geometry_.layers[i];
++      ObservedKVLayer layer{};
++      layer.window = geometry.policy.window;
++      layer.storage = static_cast<int>(cfg_.storage_for(i));
++      layer.heads = geometry.n_kv_heads;
++      layer.head_dim = geometry.head_dim;
++      layer.held_rows = std::min(layer_rows_[i], pool_.rows() / columns_);
++      layer.copied_rows = is_ring(geometry)
++          ? layer.held_rows
++          : std::min<int64_t>(out.position, layer.held_rows);
++      layer.row_bytes = pool_.layer_row_bytes(i);
++      const size_t pitch = layer.row_bytes * columns_;
++      for (const bool value : {false, true}) {
++        auto& bytes = value ? layer.value : layer.key;
++        bytes.resize(layer.copied_rows * layer.row_bytes);
++        if (bytes.empty()) {
++          continue;
++        }
++        const auto* base =
++            static_cast<const uint8_t*>(pool_.layer_data(i, value));
++        if (cudaMemcpy2DAsync(
++                bytes.data(),
++                layer.row_bytes,
++                base + layer.row_bytes * out.column,
++                pitch,
++                layer.row_bytes,
++                layer.copied_rows,
++                cudaMemcpyDeviceToHost,
++                pool_.stream()) != cudaSuccess ||
++            cudaStreamSynchronize(pool_.stream()) != cudaSuccess) {
++          return std::nullopt;
++        }
++      }
++      out.layers.push_back(std::move(layer));
++    }
++    return out;
++  }
++#endif
++
+@@ -1786,0 +1876,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
++#ifdef ET_CUDA_RESUME_OBSERVATION
++std::optional<ObservedKV> observe_sequence(CudaKVCache& cache, int32_t owner) {
++  auto* sequence = dynamic_cast<CudaBatchedSequenceCache*>(&cache);
++  return sequence ? sequence->observe(owner) : std::nullopt;
++}
++#endif
++
+diff --git a/backends/cuda/runtime/cuda_kv_cache.h b/backends/cuda/runtime/cuda_kv_cache.h
+index 5746453..f5fed07 100644
+--- a/backends/cuda/runtime/cuda_kv_cache.h
++++ b/backends/cuda/runtime/cuda_kv_cache.h
+@@ -108,0 +109,5 @@ class CudaKVCache {
++  // Full-capacity private sequence bytes, stable across pool growth/compaction.
++  virtual std::optional<std::size_t> checkpoint_bytes() const {
++    return std::nullopt;
++  }
++
+diff --git a/backends/cuda/runtime/resume_observation.h b/backends/cuda/runtime/resume_observation.h
+new file mode 100644
+index 0000000..5b9b0dd
+--- /dev/null
++++ b/backends/cuda/runtime/resume_observation.h
+@@ -0,0 +1,50 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ * All rights reserved.
++ * Licensed under the BSD-style license in the root LICENSE file.
++ */
++#pragma once
++
++// Diagnostic build only. No device pointers escape; snapshots own host bytes.
++// Call only between executor operations on the same engine thread.
++#ifdef ET_CUDA_RESUME_OBSERVATION
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <utility>
++#include <vector>
++
++namespace executorch::backends::cuda {
++class CudaKVCache;
++struct ObservedKVLayer {
++  int window, storage, heads, head_dim;
++  int64_t held_rows, copied_rows;
++  size_t row_bytes;
++  // Physical-order complete ring, or flat [0, position). Packed rows include
++  // their scales, as defined by KVStorageTraits and the native row width.
++  std::vector<uint8_t> key, value;
++};
++struct ObservedKV {
++  int owner, column, columns, max_owners, position, written, capacity,
++      max_write;
++  bool invalid, poisoned;
++  int64_t inflight_width;
++  std::vector<std::pair<int32_t, int>> mappings;
++  std::vector<int32_t> pending_owners, step_owners;
++  std::vector<ObservedKVLayer> layers;
++};
++std::optional<ObservedKV> observe_sequence(CudaKVCache& cache, int32_t owner);
++namespace batching {
++struct RawTargetStep;
++struct RawTargetOutput;
++// The callback must copy borrowed output before returning. It must never
++// execute a model method or write to any input/output/cache device storage.
++using TargetObserver = void (*)(
++    const RawTargetStep&,
++    const RawTargetOutput&,
++    const char* method,
++    int width);
++extern thread_local TargetObserver resume_target_observer;
++} // namespace batching
++} // namespace executorch::backends::cuda
++#endif
+diff --git a/examples/llm_server/README.md b/examples/llm_server/README.md
+index 960710d..113fad6 100644
+--- a/examples/llm_server/README.md
++++ b/examples/llm_server/README.md
+@@ -146,0 +147,7 @@ include all generated tokens.
++
++When the worker explicitly reports budget exhaustion, the response finishes with
++`length`, even if the visible turn contains valid `tool_calls`; those validated
++payloads are still returned. Natural tool completion remains `tool_calls`, including
++when usage equals the request cap. Server-detected stop boundaries retain their
++existing precedence, and workers without a termination reason retain the legacy
++tool-call precedence and token-count fallback.
+diff --git a/examples/llm_server/python/protocol.py b/examples/llm_server/python/protocol.py
+index 90d3edd..fe75488 100644
+--- a/examples/llm_server/python/protocol.py
++++ b/examples/llm_server/python/protocol.py
+@@ -231,0 +232 @@ class ModelCard(BaseModel):
++    max_model_len: Optional[int] = None
+diff --git a/examples/llm_server/python/serve.py b/examples/llm_server/python/serve.py
+index a8bc193..3f07934 100644
+--- a/examples/llm_server/python/serve.py
++++ b/examples/llm_server/python/serve.py
+@@ -60,0 +61,4 @@ def _validate_limits(
++    if not 0 <= getattr(args, "prefix_cache_max_bytes", 0) <= (1 << 63) - 1:
++        parser.error(
++            "--prefix-cache-max-bytes must fit a nonnegative signed 64-bit integer"
++        )
+@@ -125,0 +130 @@ def _parse_args(argv=None):
++    parser.add_argument("--prefix-cache-max-bytes", type=int, default=0)
+@@ -225,0 +231,5 @@ def main(argv=None) -> None:
++                + (
++                    ["--prefix_cache_max_bytes", str(args.prefix_cache_max_bytes)]
++                    if args.prefix_cache_max_bytes
++                    else []
++                )
+diff --git a/examples/llm_server/python/server.py b/examples/llm_server/python/server.py
+index 4a45ba7..f469f46 100644
+--- a/examples/llm_server/python/server.py
++++ b/examples/llm_server/python/server.py
+@@ -368,0 +369 @@ def build_app(
++                    max_model_len=_current_serving(app).max_context,
+diff --git a/examples/llm_server/python/serving_chat.py b/examples/llm_server/python/serving_chat.py
+index c271b96..b290c53 100644
+--- a/examples/llm_server/python/serving_chat.py
++++ b/examples/llm_server/python/serving_chat.py
+@@ -936,3 +936,6 @@ class ServingChat:
+-        # Precedence: tool call > stop boundary > worker reason > length heuristic.
+-        # `stopped` (a server-side stop sequence / special token) wins even over
+-        # the worker, since that truncation happened in the control plane.
++        # A complete tool payload does not imply natural generation completion.
++        # Preserve an explicit worker budget exhaustion unless the server already
++        # cut the output at a stop boundary. Keep tool-call precedence at that
++        # boundary, on natural completion, and for workers without a reason.
++        if worker_finish == "length" and not stopped:
++            return "length"
+diff --git a/examples/llm_server/python/tests/test_serve_launcher.py b/examples/llm_server/python/tests/test_serve_launcher.py
+index 4423a72..ac5f208 100644
+--- a/examples/llm_server/python/tests/test_serve_launcher.py
++++ b/examples/llm_server/python/tests/test_serve_launcher.py
+@@ -950,0 +951,15 @@ def test_invalid_preflight_option(argv, value):
++
++
++def test_checkpoint_byte_budget_reaches_native_worker(argv, launch):
++    serve.main(
++        argv
++        + ["--prefix-cache-entries", "1", "--prefix-cache-max-bytes", "17179869184"]
++    )
++    command = launch.stages["spawn"].call_args.args[0]
++    assert command[command.index("--prefix_cache_max_bytes") + 1] == "17179869184"
++
++
++@pytest.mark.parametrize("value", ["-1", str(1 << 63)])
++def test_checkpoint_byte_budget_rejects_invalid_sizes(argv, value):
++    with pytest.raises(SystemExit):
++        serve._parse_args(argv + ["--prefix-cache-max-bytes", value])
+diff --git a/examples/llm_server/python/tests/test_serving_regressions.py b/examples/llm_server/python/tests/test_serving_regressions.py
+index 8da576f..4c1ccad 100644
+--- a/examples/llm_server/python/tests/test_serving_regressions.py
++++ b/examples/llm_server/python/tests/test_serving_regressions.py
+@@ -62,0 +63 @@ def test_unknown_context_is_omitted_from_model_metadata(make_client):
++    assert "max_model_len" not in client.get("/v1/models").json()["data"][0]
+@@ -140,0 +142 @@ def test_model_metadata_reports_context_limit(make_client):
++    assert model["max_model_len"] == 65536
+diff --git a/examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp b/examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp
+index b04e919..34e9c7b 100644
+--- a/examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp
++++ b/examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp
+@@ -1137,13 +1137 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
+-  auto target_id =
+-      admit_target([this] { return target_->cache_control().seq_new(); });
+-  if (!target_id) {
+-    return std::nullopt;
+-  }
+-  limit_draft_growth();
+-  auto draft_id = draft_ctl_->seq_new();
+-  if (!draft_id) {
+-    if (target_->cache_control().seq_rm(*target_id)) {
+-      idle_compaction_.resume_target();
+-    }
+-    return std::nullopt;
+-  }
++  idle_compaction_.resume();
+@@ -1152,0 +1141,12 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
++    auto target_id =
++        admit_target([this] { return target_->cache_control().seq_new(); });
++    if (!target_id) {
++      return std::nullopt;
++    }
++    batching::SequenceGuard target_owner(target_->cache_control(), *target_id);
++    limit_draft_growth();
++    auto draft_id = draft_ctl_->seq_new();
++    if (!draft_id) {
++      return std::nullopt;
++    }
++    batching::SequenceGuard draft_owner(*draft_ctl_, *draft_id);
+@@ -1154,0 +1155,2 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
++    target_owner.release();
++    draft_owner.release();
+@@ -1158,3 +1159,0 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
+-    target_->cache_control().seq_rm(*target_id);
+-    draft_ctl_->seq_rm(*draft_id);
+-    idle_compaction_.resume();
+@@ -1194,16 +1193,5 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
+-  const int32_t source_target = state.target_id;
+-  auto target_id = admit_target([this, upto, source_target] {
+-    return upto == 0 ? target_->cache_control().seq_new()
+-                     : target_->cache_control().seq_clone(source_target, upto);
+-  });
+-  if (!target_id) {
+-    return std::nullopt;
+-  }
+-  limit_draft_growth();
+-  auto draft_id = draft_upto == 0
+-      ? draft_ctl_->seq_new()
+-      : draft_ctl_->seq_clone(state.draft_id, draft_upto);
+-  if (!draft_id) {
+-    if (target_->cache_control().seq_rm(*target_id)) {
+-      idle_compaction_.resume_target();
+-    }
++  const auto kept =
++      df::kept_hidden_rows(state.hidden.rows(), draft_position, upto);
++  // Reject inconsistent frontiers/backlog before allocating either owner.
++  if (draft_position < 0 || draft_position > state.frontier || !kept ||
++      target_->cache_control().pos(state.target_id) != state.frontier) {
+@@ -1211,0 +1200 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
++  idle_compaction_.resume();
+@@ -1214,0 +1204,19 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
++    const int32_t source_target = state.target_id;
++    auto target_id = admit_target([this, upto, source_target] {
++      return upto == 0
++          ? target_->cache_control().seq_new()
++          : target_->cache_control().seq_clone(source_target, upto);
++    });
++    if (!target_id) {
++      return std::nullopt;
++    }
++    // Own target immediately: draft admission and hidden allocation may throw.
++    batching::SequenceGuard target_owner(target_->cache_control(), *target_id);
++    limit_draft_growth();
++    auto draft_id = draft_upto == 0
++        ? draft_ctl_->seq_new()
++        : draft_ctl_->seq_clone(state.draft_id, draft_upto);
++    if (!draft_id) {
++      return std::nullopt;
++    }
++    batching::SequenceGuard draft_owner(*draft_ctl_, *draft_id);
+@@ -1217,12 +1225,5 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
+-    copy.pending = upto == state.frontier ? state.pending : std::nullopt;
+-    const auto kept =
+-        df::kept_hidden_rows(state.hidden.rows(), draft_position, upto);
+-    if (!kept ||
+-        !copy.hidden.append(
+-            state.hidden.data(),
+-            *kept,
+-            ::executorch::extension::cuda::getCallerStream().value_or(
+-                cudaStreamPerThread))) {
+-      target_->cache_control().seq_rm(*target_id);
+-      draft_ctl_->seq_rm(*draft_id);
+-      idle_compaction_.resume();
++    // A prefix clone has no emitted feedback. Retaining a sampled pending
++    // token could incorrectly select pending_decode for a coincidentally equal
++    // new prompt suffix under a different request sampling policy.
++    copy.pending.reset();
++    if (!copy.hidden.append(state.hidden.data(), *kept, caller_stream())) {
+@@ -1233,0 +1235,2 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
++    target_owner.release();
++    draft_owner.release();
+@@ -1237,3 +1239,0 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
+-    target_->cache_control().seq_rm(*target_id);
+-    draft_ctl_->seq_rm(*draft_id);
+-    idle_compaction_.resume();
+@@ -1244,0 +1245,17 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
++std::optional<std::size_t> MuseGlimmerCudaDFlashExecutor::checkpoint_bytes(
++    SessionId session) const {
++  const auto it = sessions_.find(session);
++  if (it == sessions_.end() || failed_ || it->second.poisoned) {
++    return std::nullopt;
++  }
++  const auto target = target_->checkpoint_bytes(it->second.target_id);
++  const auto draft = draft_kv_->checkpoint_bytes();
++  const auto hidden = it->second.hidden.capacity() * row_bytes_;
++  const auto limit = std::numeric_limits<std::size_t>::max();
++  if (!target || !draft || *target > limit - *draft ||
++      hidden > limit - *target - *draft) {
++    return std::nullopt;
++  }
++  return *target + *draft + hidden;
++}
++
+diff --git a/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h b/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h
+index 6617715..7e7805b 100644
+--- a/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h
++++ b/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h
+@@ -340,0 +341,2 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
++  std::optional<std::size_t> checkpoint_bytes(
++      batching::SessionId session) const override;
+diff --git a/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.cpp b/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.cpp
+index 04811eb..c6d398c 100644
+--- a/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.cpp
++++ b/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.cpp
+@@ -133,0 +134,4 @@ DEFINE_int32(
++DEFINE_uint64(
++    prefix_cache_max_bytes,
++    0,
++    "Persistent checkpoint payload byte budget; 0 retains count-only admission");
+@@ -279,0 +284 @@ create_muse_glimmer_batching_runtime(
++  serving.prefix_cache_max_bytes = FLAGS_prefix_cache_max_bytes;
+diff --git a/examples/models/muse-glimmer/serving/serve_batching.py b/examples/models/muse-glimmer/serving/serve_batching.py
+index 72847a4..dcf8660 100644
+--- a/examples/models/muse-glimmer/serving/serve_batching.py
++++ b/examples/models/muse-glimmer/serving/serve_batching.py
+@@ -200,0 +201,6 @@ def _parse_args(argv=None):
++    parser.add_argument(
++        "--prefix-cache-max-bytes",
++        type=int,
++        default=0,
++        help="Persistent checkpoint payload byte budget; 0 uses entry count only.",
++    )
+@@ -503,0 +510 @@ def _worker_command(args):
++        ("prefix_cache_max_bytes", args.prefix_cache_max_bytes),
+diff --git a/examples/models/muse-glimmer/tests/cuda_dflash_native_test.cpp b/examples/models/muse-glimmer/tests/cuda_dflash_native_test.cpp
+index 525abb6..11c8c26 100644
+--- a/examples/models/muse-glimmer/tests/cuda_dflash_native_test.cpp
++++ b/examples/models/muse-glimmer/tests/cuda_dflash_native_test.cpp
+@@ -2994 +2994 @@ TEST_F(CudaDFlashNative, CloneBudgetRewindCapacityAndFailureAreClosed) {
+-  EXPECT_EQ(Peer::pending(*executor_, *full), prediction(19));
++  EXPECT_FALSE(Peer::pending(*executor_, *full));
+@@ -3002 +3002 @@ TEST_F(CudaDFlashNative, CloneBudgetRewindCapacityAndFailureAreClosed) {
+-  EXPECT_EQ(out.outputs[0]->tokens, Tokens({prediction(20)}));
++  EXPECT_EQ(out.outputs[0]->tokens, predictions(20, 2));
+@@ -3004 +3004,2 @@ TEST_F(CudaDFlashNative, CloneBudgetRewindCapacityAndFailureAreClosed) {
+-      executor_->stats().target_preamble_calls, before.target_preamble_calls);
++      executor_->stats().target_preamble_calls,
++      before.target_preamble_calls + 1);
+diff --git a/examples/models/muse-glimmer/tests/cuda_resume_observation.cpp b/examples/models/muse-glimmer/tests/cuda_resume_observation.cpp
+new file mode 100644
+index 0000000..d59f9c8
+--- /dev/null
++++ b/examples/models/muse-glimmer/tests/cuda_resume_observation.cpp
+@@ -0,0 +1,963 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ * All rights reserved.
++ * Licensed under the BSD-style license in the root LICENSE file.
++ */
++// Standalone full-model diagnostic. Never link into a serving/performance
++// build.
++#include <cuda_runtime.h>
++#include <executorch/backends/cuda/runtime/resume_observation.h>
++#include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
++#include <executorch/extension/cuda/caller_stream.h>
++#include <executorch/extension/llm/batching/decode_first_scheduler.h>
++#include <executorch/extension/llm/batching/prefix_cache.h>
++#include <executorch/runtime/platform/runtime.h>
++#include <nlohmann/json.hpp>
++#include <pytorch/tokenizers/hf_tokenizer.h>
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <numeric>
++#include <stdexcept>
++
++namespace llm = executorch::extension::llm;
++namespace b = llm::batching;
++namespace cu = executorch::backends::cuda;
++namespace cb = cu::batching;
++namespace rt = executorch::runtime;
++using DFlash = llm::MuseGlimmerCudaDFlashExecutor;
++using Tokens = std::vector<b::Token>;
++using Json = nlohmann::json;
++namespace fs = std::filesystem;
++static fs::path output;
++static std::string phase;
++static int logit_number = 0;
++
++static void record(Json event) {
++  std::ofstream file(output / "events.jsonl", std::ios::app);
++  file << event.dump() << '\n';
++  if (!file)
++    throw std::runtime_error("cannot write event");
++}
++static void require(bool ok, const std::string& name) {
++  record({{"check", name}, {"status", ok ? "pass" : "fail"}, {"phase", phase}});
++  if (!ok)
++    throw std::runtime_error(name);
++}
++static void binary(const std::string& name, const void* data, size_t size) {
++  std::ofstream file(output / name, std::ios::binary);
++  if (size)
++    file.write(static_cast<const char*>(data), size);
++  if (!file)
++    throw std::runtime_error("cannot write " + name);
++}
++static void copy_host(void* to, const void* from, size_t bytes) {
++  if (!bytes)
++    return;
++  auto stream = executorch::extension::cuda::getCallerStream().value_or(
++      cudaStreamPerThread);
++  if (cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToHost, stream) !=
++          cudaSuccess ||
++      cudaStreamSynchronize(stream) != cudaSuccess)
++    throw std::runtime_error("diagnostic copy failed");
++}
++struct State {
++  Json meta;
++  cu::ObservedKV target, draft;
++  std::vector<uint8_t> hidden;
++};
++namespace executorch::extension::llm {
++// Uses the existing test-peer friendship; no production executor layout change.
++struct CudaDFlashTestPeer {
++  static State snapshot(DFlash& executor, b::SessionId sid) {
++    // Executor CallOrder records its stream event on return. Fence the current
++    // stream before reading its independently owned hidden rows.
++    const auto& s = executor.sessions_.at(sid);
++    State out;
++    auto* kv =
++        dynamic_cast<cu::CudaKVCache*>(&executor.target_->cache_control());
++    if (!kv)
++      throw std::runtime_error("target is not a CUDA KV cache");
++    auto target = cu::observe_sequence(*kv, s.target_id);
++    auto draft = cu::observe_sequence(*executor.draft_kv_, s.draft_id);
++    if (!target || !draft)
++      throw std::runtime_error("sequence observation unavailable");
++    out.target = std::move(*target);
++    out.draft = std::move(*draft);
++    out.hidden.resize(s.hidden.rows() * s.hidden.row_bytes());
++    copy_host(out.hidden.data(), s.hidden.data(), out.hidden.size());
++    out.meta = {{"session", sid}, {"frontier", s.frontier},
++      {"target_id", s.target_id}, {"draft_id", s.draft_id},
++      {"hidden_rows", s.hidden.rows()}, {"hidden_row_bytes", s.hidden.row_bytes()},
++      {"hidden_capacity", s.hidden.capacity()},
++      {"hidden_address", reinterpret_cast<uintptr_t>(s.hidden.data())},
++      {"poisoned", s.poisoned}, {"pending", s.pending ? Json(*s.pending) : Json()},
++      {"sampling", s.sampling ? Json{{"temperature", s.sampling->temperature},
++        {"top_p", s.sampling->top_p}, {"top_k", s.sampling->top_k}} : Json()},
++      {"seed", s.seed ? Json(*s.seed) : Json()},
++      {"block", executor.block_}, {"proposals", executor.proposals_},
++      {"max_sessions", executor.max_sessions_}, {"max_context", executor.max_context_}};
++    return out;
++  }
++};
++} // namespace executorch::extension::llm
++using Peer = llm::CudaDFlashTestPeer;
++
++static Json save_kv(const cu::ObservedKV& kv, const std::string& name) {
++  Json meta = {
++      {"owner", kv.owner},
++      {"column", kv.column},
++      {"columns", kv.columns},
++      {"max_owners", kv.max_owners},
++      {"position", kv.position},
++      {"written", kv.written},
++      {"capacity", kv.capacity},
++      {"max_write", kv.max_write},
++      {"invalid", kv.invalid},
++      {"poisoned", kv.poisoned},
++      {"inflight_width", kv.inflight_width},
++      {"mappings", kv.mappings},
++      {"pending_owners", kv.pending_owners},
++      {"step_owners", kv.step_owners},
++      {"layers", Json::array()}};
++  for (size_t i = 0; i < kv.layers.size(); ++i) {
++    const auto& l = kv.layers[i];
++    std::string prefix = name + ".layer" + std::to_string(i);
++    binary(prefix + ".k.bin", l.key.data(), l.key.size());
++    binary(prefix + ".v.bin", l.value.data(), l.value.size());
++    meta["layers"].push_back(
++        {{"window", l.window},
++         {"storage", l.storage},
++         {"heads", l.heads},
++         {"head_dim", l.head_dim},
++         {"held_rows", l.held_rows},
++         {"copied_rows", l.copied_rows},
++         {"row_bytes", l.row_bytes},
++         {"valid_logical_begin",
++          l.window ? std::max(0, kv.position - l.window + 1) : 0},
++         {"valid_logical_end", kv.position},
++         {"logical_cursor", kv.position},
++         {"physical_cursor",
++          l.window
++              ? kv.position % std::min(kv.capacity, l.window + kv.max_write - 1)
++              : kv.position},
++         {"key_file", prefix + ".k.bin"},
++         {"value_file", prefix + ".v.bin"}});
++  }
++  return meta;
++}
++static State
++snapshot(DFlash& executor, b::SessionId sid, const std::string& name) {
++  State s = Peer::snapshot(executor, sid);
++  s.meta["target"] = save_kv(s.target, name + ".target");
++  s.meta["draft"] = save_kv(s.draft, name + ".draft");
++  binary(name + ".hidden.bin", s.hidden.data(), s.hidden.size());
++  std::ofstream(output / (name + ".json")) << s.meta.dump(2) << '\n';
++  require(
++      s.target.position == s.meta["frontier"] && s.draft.position >= 0 &&
++          s.draft.position <= s.target.position &&
++          s.meta["hidden_rows"] == s.target.position - s.draft.position &&
++          !s.meta["poisoned"].get<bool>(),
++      name + ": frontier and hidden backlog");
++  return s;
++}
++static void compare_kv(
++    const cu::ObservedKV& source,
++    const cu::ObservedKV& branch,
++    const std::string& name,
++    bool independent,
++    bool full_ring = false) {
++  require(
++      !source.invalid && !branch.invalid && !source.poisoned &&
++          !branch.poisoned,
++      name + ": valid owners");
++  require(
++      !independent ||
++          (source.owner != branch.owner && source.column != branch.column),
++      name + ": independent live owner mappings");
++  require(
++      branch.position <= source.position && branch.written == source.written &&
++          branch.layers.size() == source.layers.size(),
++      name + ": retained planner state");
++  for (size_t i = 0; i < branch.layers.size(); ++i) {
++    const auto& a = source.layers[i];
++    const auto& z = branch.layers[i];
++    require(
++        a.window == z.window && a.storage == z.storage &&
++            a.row_bytes == z.row_bytes,
++        name + ": geometry " + std::to_string(i));
++    bool equal = true;
++    if (!z.window || full_ring) {
++      equal = a.key.size() >= z.key.size() &&
++          a.value.size() >= z.value.size() &&
++          std::equal(z.key.begin(), z.key.end(), a.key.begin()) &&
++          std::equal(z.value.begin(), z.value.end(), a.value.begin());
++    } else {
++      // Pool resizing preserves live history, not unwritten allocation tails.
++      // A subsequent step reads [position-window+1, position), then its writes.
++      // Compare those exact physical bytes; retain the complete raw snapshots.
++      const int begin = std::max(0, branch.position - z.window + 1);
++      const int ring =
++          std::min(branch.capacity, z.window + branch.max_write - 1);
++      for (int logical = begin; equal && logical < branch.position; ++logical) {
++        const size_t offset = (logical % ring) * z.row_bytes;
++        equal = offset + z.row_bytes <= a.key.size() &&
++            offset + z.row_bytes <= z.key.size() &&
++            std::equal(
++                    z.key.begin() + offset,
++                    z.key.begin() + offset + z.row_bytes,
++                    a.key.begin() + offset) &&
++            std::equal(
++                    z.value.begin() + offset,
++                    z.value.begin() + offset + z.row_bytes,
++                    a.value.begin() + offset);
++      }
++    }
++    require(
++        equal,
++        name + ": exact retained KV and packed scales " + std::to_string(i));
++  }
++}
++static void compare_clone(
++    const State& source,
++    const State& branch,
++    int boundary,
++    const std::string& name) {
++  require(
++      branch.target.position == boundary &&
++          branch.draft.position == std::min(source.draft.position, boundary),
++      name + ": rewind positions");
++  compare_kv(source.target, branch.target, name + " target", true, true);
++  compare_kv(source.draft, branch.draft, name + " draft", true, true);
++  require(
++      source.hidden.size() >= branch.hidden.size() &&
++          std::equal(
++              branch.hidden.begin(),
++              branch.hidden.end(),
++              source.hidden.begin()),
++      name + ": exact hidden prefix");
++  require(
++      branch.hidden.empty() ||
++          source.meta["hidden_address"] != branch.meta["hidden_address"],
++      name + ": independent hidden allocation");
++  require(
++      branch.meta["pending"].is_null() && branch.meta["sampling"].is_null() &&
++          branch.meta["seed"].is_null(),
++      name + ": fresh request feedback and sampling");
++}
++static void observe_logits(
++    const cb::RawTargetStep& step,
++    const cb::RawTargetOutput& raw,
++    const char* method,
++    int width) {
++  const size_t rows = raw.selected_indices.size();
++  if (!rows)
++    return;
++  if (raw.logits.scalar_type() != executorch::aten::ScalarType::Float)
++    throw std::runtime_error("expected real target FP32 logits");
++  const int vocab = raw.logits.size(raw.logits.dim() - 1);
++  std::vector<float> values(rows * vocab);
++  copy_host(
++      values.data(),
++      raw.logits.const_data_ptr(),
++      values.size() * sizeof(float));
++  const std::string file =
++      phase + ".logits" + std::to_string(logit_number++) + ".f32";
++  binary(file, values.data(), values.size() * sizeof(float));
++  Json event = {
++      {"phase", phase},
++      {"event", "target_logits"},
++      {"file", file},
++      {"method", method},
++      {"width", width},
++      {"offset", raw.offset},
++      {"length", raw.length},
++      {"rows", rows},
++      {"vocab", vocab},
++      {"selected", raw.selected_indices},
++      {"input_positions", step.positions},
++      {"input_tokens", step.tokens},
++      {"owners", step.seq_ids},
++      {"row_summary", Json::array()}};
++  for (size_t r = 0; r < rows; ++r) {
++    const float* row = values.data() + r * vocab;
++    std::vector<int> ids(vocab);
++    std::iota(ids.begin(), ids.end(), 0);
++    std::partial_sort(
++        ids.begin(), ids.begin() + 5, ids.end(), [&](int a, int z) {
++          return row[a] > row[z] || (row[a] == row[z] && a < z);
++        });
++    Json top = Json::array();
++    for (int k = 0; k < 5; ++k)
++      top.push_back({ids[k], row[ids[k]]});
++    Json ranks;
++    for (int id : {43, 26})
++      ranks[std::to_string(id)] = {
++          {"value", row[id]},
++          {"strict_rank",
++           1 +
++               std::count_if(
++                   row, row + vocab, [&](float v) { return v > row[id]; })},
++          {"winner_margin", row[ids[0]] - row[id]}};
++    const auto selected = step.logit_indices[raw.selected_indices[r]];
++    event["row_summary"].push_back(
++        {{"position", step.positions[selected]},
++         {"top5", top},
++         {"top2_margin", row[ids[0]] - row[ids[1]]},
++         {"historical_alternatives", ranks}});
++  }
++  record(event);
++}
++static Tokens execute(
++    DFlash& executor,
++    b::SessionId sid,
++    int pos,
++    Tokens tokens,
++    bool predict) {
++  b::BatchOutput out;
++  auto payload = std::make_shared<const Tokens>(std::move(tokens));
++  require(
++      executor.execute(
++          {{{sid, predict, 0, payload->size(), payload, pos}}}, out),
++      phase + ": execute");
++  Tokens result;
++  if (predict) {
++    require(
++        out.outputs.size() == 1 && out.outputs[0].has_value(),
++        phase + ": output");
++    result = out.outputs[0]->tokens;
++  }
++  record(
++      {{"event", "generated_ids"},
++       {"phase", phase},
++       {"position", pos},
++       {"tokens", result}});
++  return result;
++}
++static b::SessionId clone(DFlash& executor, b::SessionId sid, int boundary) {
++  auto result = executor.clone(sid, boundary);
++  require(result.has_value(), "native clone at " + std::to_string(boundary));
++  return *result;
++}
++
++// Route the real Runner/PrefixCache through the production executor, observing
++// only on its owning thread. No alternate model or sampler implementation.
++class ObservedExecutor final : public b::Executor {
++ public:
++  explicit ObservedExecutor(DFlash& executor, bool observe_eviction = false)
++      : executor_(executor), observe_eviction_(observe_eviction) {}
++  size_t preferred_batch_tokens() const override {
++    return executor_.preferred_batch_tokens();
++  }
++  bool initialize() override {
++    cb::resume_target_observer = observe_logits;
++    return executor_.initialize();
++  }
++  b::IdleMaintenanceResult on_idle() override {
++    return executor_.on_idle();
++  }
++  std::optional<b::SessionId> open_session() override {
++    return executor_.open_session();
++  }
++  void close_session(b::SessionId sid) override {
++    if (observe_eviction_ && first_checkpoint_ == sid && adopted_) {
++      auto before = snapshot(executor_, *adopted_, "eviction-active-before");
++      executor_.close_session(sid);
++      auto after = snapshot(executor_, *adopted_, "eviction-active-after");
++      compare_kv(
++          before.target,
++          after.target,
++          "evicted source target survival",
++          false,
++          true);
++      compare_kv(
++          before.draft,
++          after.draft,
++          "evicted source draft survival",
++          false,
++          true);
++      require(before.hidden == after.hidden, "evicted source hidden survival");
++      // Payload filenames and the cache-wide owner inventory are observation
++      // metadata, not this session's state. KV bytes were checked above.
++      auto before_state = before.meta;
++      auto after_state = after.meta;
++      before_state.erase("target");
++      before_state.erase("draft");
++      after_state.erase("target");
++      after_state.erase("draft");
++      require(
++          before_state == after_state,
++          "evicted source executor state survival");
++      for (const auto& pair :
++           {std::pair{&before.target, &after.target},
++            std::pair{&before.draft, &after.draft}}) {
++        require(
++            pair.first->mappings.size() == pair.second->mappings.size() + 1 &&
++                std::includes(
++                    pair.first->mappings.begin(),
++                    pair.first->mappings.end(),
++                    pair.second->mappings.begin(),
++                    pair.second->mappings.end()),
++            "retirement removes exactly one owner without remapping survivors");
++      }
++      ++eviction_checks_;
++      first_checkpoint_.reset();
++    } else {
++      executor_.close_session(sid);
++    }
++  }
++  size_t eviction_checks() const {
++    return eviction_checks_;
++  }
++  std::optional<size_t> checkpoint_bytes(b::SessionId sid) const override {
++    return executor_.checkpoint_bytes(sid);
++  }
++  void set_sampling(
++      b::SessionId sid,
++      const b::SamplingParams& params,
++      std::optional<uint64_t> seed) override {
++    executor_.set_sampling(sid, params, seed);
++  }
++  bool accepts(const b::PreparedInput& input) const override {
++    return executor_.accepts(input);
++  }
++  std::optional<b::SessionId> clone(b::SessionId sid, b::Position upto)
++      override {
++    const auto clone_index = clones_++;
++    const std::string name = "runner-clone-" + std::to_string(clone_index);
++    auto before = snapshot(executor_, sid, name + "-source-before");
++    if (observe_eviction_ && clone_index == 0) {
++      require(
++          before.meta["max_sessions"] == 4 && before.target.max_owners >= 4 &&
++              before.draft.max_owners >= 4,
++          "capacity2 target and draft owner admission");
++    }
++    auto result = executor_.clone(sid, upto);
++    record(
++        {{"event", "runner_clone"},
++         {"source", sid},
++         {"upto", upto},
++         {"created", result ? Json(*result) : Json()},
++         {"phase", phase}});
++    if (result) {
++      if (observe_eviction_ && clone_index == 0)
++        first_checkpoint_ = *result;
++      if (observe_eviction_ && clone_index == 2)
++        adopted_ = *result;
++      auto after = snapshot(executor_, sid, name + "-source-after");
++      auto branch = snapshot(executor_, *result, name + "-branch");
++      if (observe_eviction_ && clone_index == 3) {
++        require(
++            branch.target.mappings.size() == 4 &&
++                branch.draft.mappings.size() == 4,
++            "capacity2 four independent target and draft owners resident");
++      }
++      compare_clone(after, branch, upto, name);
++      compare_kv(before.target, after.target, name + " source target", false);
++      compare_kv(before.draft, after.draft, name + " source draft", false);
++      require(
++          before.hidden == after.hidden, name + ": source hidden preserved");
++    }
++    return result;
++  }
++  bool execute(const b::BatchInput& batch, b::BatchOutput& out) override {
++    const bool ok = executor_.execute(batch, out);
++    Json event = {
++        {"event", "runner_execute"},
++        {"phase", phase},
++        {"ok", ok},
++        {"inputs", Json::array()},
++        {"outputs", Json::array()}};
++    for (const auto& input : batch.inputs)
++      event["inputs"].push_back(
++          {{"sid", input.sid},
++           {"start", input.position + input.offset},
++           {"size", input.size},
++           {"produce_output", input.produce_output}});
++    for (const auto& item : out.outputs)
++      if (item)
++        event["outputs"].push_back(
++            {{"sid", item->sid}, {"tokens", item->tokens}});
++    record(event);
++    if (ok) {
++      for (const auto& input : batch.inputs) {
++        if (input.position + input.offset == 276) {
++          snapshot(executor_, input.sid, phase + "-after-suffix");
++        }
++      }
++    }
++    return ok;
++  }
++
++ private:
++  DFlash& executor_;
++  size_t clones_ = 0;
++  bool observe_eviction_ = false;
++  std::optional<b::SessionId> first_checkpoint_, adopted_;
++  size_t eviction_checks_ = 0;
++};
++
++static void runner_checks(
++    DFlash& executor,
++    const Tokens& prompt,
++    tokenizers::HFTokenizer& tokenizer,
++    const Json& input) {
++  ObservedExecutor observed(executor);
++  const size_t width = executor.preferred_batch_tokens();
++  b::Runner runner(
++      observed,
++      b::DecodeFirstScheduler::create(
++          std::max<size_t>(width, 2), 1, std::max<size_t>(width, 2) - 1));
++  b::PrefixCache cache(1, {}, 17179869184ULL);
++  auto open = [&]() {
++    auto session = runner.open_session_async().get();
++    require(session.has_value(), "Runner real owner admission");
++    return std::move(*session);
++  };
++  b::GenConfig config;
++  config.max_new_tokens = 256;
++  config.seed = 7;
++  config.sampling = {0, 1, 0};
++  config.stop_tokens = {200001};
++  for (const auto& stop : input["request"]["stop"]) {
++    auto ids = tokenizer.encode(stop.get<std::string>(), 0, 0);
++    require(
++        ids.ok() && ids->size() == 1,
++        "original stop is a single special token");
++    config.stop_tokens.push_back(ids->front());
++  }
++  auto generate = [&](b::Session& session,
++                      const Tokens& delta,
++                      b::GenConfig cfg,
++                      b::PrefixCache::PromptCapture* capture = nullptr) {
++    Tokens tokens;
++    auto callback = [&](const b::GenerationUpdate& update) {
++      tokens.insert(tokens.end(), update.tokens.begin(), update.tokens.end());
++      record(
++          {{"event", "runner_delivered_ids"},
++           {"phase", phase},
++           {"tokens", update.tokens},
++           {"finish",
++            update.finish_reason ? Json(static_cast<int>(*update.finish_reason))
++                                 : Json()},
++           {"error", update.error_message}});
++    };
++    b::GenerationCallback wrapped = callback;
++    if (capture)
++      wrapped = capture->wrap(callback);
++    auto handle = session.generate_async(delta, cfg, std::move(wrapped));
++    handle.wait();
++    require(
++        handle.finish_reason() != b::FinishReason::Failed,
++        phase + ": Runner generation succeeded");
++    Json summary = {
++        {"phase", phase},
++        {"tokens", tokens},
++        {"count_including_stop", tokens.size()},
++        {"finish", static_cast<int>(*handle.finish_reason())},
++        {"committed_position", session.position()},
++        {"max_new_tokens", cfg.max_new_tokens},
++        {"seed", *cfg.seed},
++        {"temperature", cfg.sampling.temperature}};
++    if (!tokens.empty() &&
++        std::find(
++            cfg.stop_tokens.begin(), cfg.stop_tokens.end(), tokens.back()) !=
++            cfg.stop_tokens.end()) {
++      summary["matched_stop_id"] = tokens.back();
++      tokens.pop_back();
++    }
++    summary["ids_excluding_terminal_stop"] = tokens;
++    summary["count_excluding_terminal_stop"] = tokens.size();
++    std::ofstream(output / (phase + "-generation.json"))
++        << summary.dump(2) << '\n';
++    return tokens;
++  };
++  phase = "runner-cold";
++  auto cold = open();
++  auto capture = cache.capture_prompt(cold, prompt);
++  auto cold_ids = generate(cold, prompt, config, &capture);
++  require(capture.collect(), "real prompt277 checkpoint published");
++  require(
++      cache.size() == 1 && cache.bytes() > 0 && cache.bytes() <= 17179869184ULL,
++      "real one-entry positive byte budget");
++  cold = {};
++  phase = "runner-hot";
++  auto match = cache.lookup(prompt);
++  require(match && match->matched_tokens == 276, "real exact-hit restore276");
++  auto hot_ids = generate(
++      match->session, Tokens(prompt.begin() + 276, prompt.end()), config);
++  record(
++      {{"event", "cold_hot_observation"},
++       {"cold", cold_ids},
++       {"hot", hot_ids},
++       {"equal", cold_ids == hot_ids},
++       {"classification", "descriptive; no full-model floating tolerance"}});
++  match.reset();
++
++  // Explicit diagnostic fixed-token replay: the historical common 33 IDs are
++  // inputs, never replacement samples or changes to the serving/AA protocol.
++  Tokens history = input["history"].get<Tokens>();
++  require(history.size() == 33, "historical common prefix length33");
++  Tokens extended = prompt;
++  extended.insert(extended.end(), history.begin(), history.end());
++  auto one = config;
++  one.max_new_tokens = 1;
++  phase = "fixed-history-cold310";
++  auto reference = open();
++  generate(reference, extended, one);
++  reference = {};
++  phase = "fixed-history-replay34";
++  auto fixed = cache.lookup(prompt);
++  require(
++      fixed && fixed->matched_tokens == 276,
++      "fixed replay uses valid restore276");
++  Tokens suffix{prompt.back()};
++  suffix.insert(suffix.end(), history.begin(), history.end());
++  generate(fixed->session, suffix, one);
++  record(
++      {{"event", "fixed_history_contract"},
++       {"logical_history", extended},
++       {"comparison_position", 309},
++       {"next_generated_index", 33},
++       {"tolerance_applied", nullptr}});
++
++  phase = "namespace";
++  auto identity = b::token_identity(std::make_shared<const Tokens>(prompt));
++  identity.namespace_id = 7;
++  auto namespaced = cache.capture_identity(fixed->session, identity);
++  require(namespaced.capture_at(277), "namespace capture queued");
++  require(
++      !namespaced.collect(), "live source lease prevents one-entry eviction");
++  fixed->lease.reset();
++  auto unpinned = cache.capture_identity(fixed->session, identity);
++  require(unpinned.capture_at(277), "unpinned namespace capture queued");
++  require(
++      unpinned.collect(),
++      "namespace checkpoint published after adoption lease release");
++  fixed.reset();
++  require(!cache.lookup(prompt), "different trusted namespace cannot reuse");
++  auto same = cache.lookup_identity(identity);
++  require(
++      same && same->matched_tokens == 276, "same trusted namespace reuses276");
++  auto four = config;
++  four.max_new_tokens = 4;
++  generate(same->session, {prompt.back()}, four);
++  same.reset();
++
++  phase = "publication-recovery";
++  auto publisher = open();
++  generate(publisher, prompt, one);
++  identity.namespace_id = 9;
++  auto refused = cache.capture_identity(publisher, identity);
++  require(refused.capture_at(277), "late publication capture admitted");
++  require(
++      !refused.collect([] { return false; }),
++      "late publication veto discards native checkpoint");
++  auto retry = cache.capture_identity(publisher, identity);
++  require(
++      retry.capture_at(277) && retry.collect(),
++      "publication recovery succeeds");
++  publisher = {};
++
++  phase = "cancellation";
++  auto cancelled = cache.lookup_identity(identity);
++  require(cancelled.has_value(), "cancellation branch adopted");
++  auto cancelled_capture = cache.capture_identity(cancelled->session, identity);
++  std::promise<void> first;
++  auto first_ready = first.get_future();
++  std::atomic<bool> signalled{false};
++  auto callback =
++      cancelled_capture.wrap([&](const b::GenerationUpdate& update) {
++        record(
++            {{"event", "cancellation_delivered"},
++             {"tokens", update.tokens},
++             {"finish",
++              update.finish_reason
++                  ? Json(static_cast<int>(*update.finish_reason))
++                  : Json()}});
++        if (!signalled.exchange(true))
++          first.set_value();
++      });
++  auto handle = cancelled->session.generate_async(
++      Tokens{prompt.back()}, config, std::move(callback));
++  first_ready.wait();
++  handle.cancel();
++  handle.wait();
++  require(
++      handle.finish_reason() == b::FinishReason::Cancelled,
++      "real generation cancels after first delivery");
++  require(
++      !cancelled_capture.collect([] { return false; }),
++      "cancelled producer cannot publish late capture");
++  cancelled.reset();
++  phase = "useful-after-cancel";
++  auto recovered = cache.lookup_identity(identity);
++  require(
++      recovered && recovered->matched_tokens == 276,
++      "checkpoint survives producer cancellation");
++  generate(recovered->session, {prompt.back()}, four);
++  recovered.reset();
++  runner.shutdown();
++  record(
++      {{"event", "runner_checks_complete"},
++       {"cache_entries", 1},
++       {"max_bytes", 17179869184ULL},
++       {"multiple_retained_eviction", "untested in one-entry recipe"}});
++}
++
++// Separately bound capacity-two variant: four resident owners in each native
++// cache, one active generation. It never changes the primary one-entry recipe.
++static void capacity_two_checks(DFlash& executor, const Tokens& prompt) {
++  phase = "capacity2-publish";
++  ObservedExecutor observed(executor, true);
++  const size_t width = std::max<size_t>(executor.preferred_batch_tokens(), 2);
++  b::Runner runner(
++      observed, b::DecodeFirstScheduler::create(width, 1, width - 1));
++  b::PrefixCache cache(2, {}, 17179869184ULL);
++  b::GenConfig config;
++  config.max_new_tokens = 1;
++  config.seed = 7;
++  auto identity = b::token_identity(std::make_shared<const Tokens>(prompt));
++  for (uint64_t ns : {17, 18}) {
++    identity.namespace_id = ns;
++    auto producer = runner.open_session_async().get();
++    require(producer.has_value(), "capacity2 producer admitted");
++    auto capture = cache.capture_identity(*producer, identity);
++    auto handle = producer->generate_async(prompt, config, capture.wrap());
++    handle.wait();
++    require(
++        handle.finish_reason() == b::FinishReason::NewTokenLimit,
++        "capacity2 producer completes");
++    require(capture.collect(), "capacity2 independent checkpoint published");
++  }
++  require(
++      cache.size() == 2 && cache.bytes() > 0 && cache.bytes() <= 17179869184ULL,
++      "two retained checkpoints within positive16GiB");
++  identity.namespace_id = 17;
++  auto adopted = cache.lookup_identity(identity);
++  require(
++      adopted && adopted->matched_tokens == 276,
++      "capacity2 active branch adopted");
++  adopted->lease.reset();
++  identity.namespace_id = 18;
++  require(
++      cache.touch_identity(identity),
++      "second entry newer than eviction source");
++  Tokens extended = prompt;
++  extended.push_back(prompt.back());
++  auto query = b::token_identity(std::make_shared<const Tokens>(extended));
++  query.namespace_id = 18;
++  auto replacement = cache.lookup_identity(query);
++  require(
++      replacement && replacement->matched_tokens == 277,
++      "fourth owner admitted at checkpoint277");
++  phase = "capacity2-retire";
++  identity.namespace_id = 19;
++  require(
++      cache.insert_identity(identity, std::move(replacement->session)),
++      "third checkpoint evicts unleased oldest source");
++  replacement.reset();
++  identity.namespace_id = 17;
++  require(!cache.lookup_identity(identity), "retired source no longer indexed");
++  require(cache.size() == 2, "two retained entries remain after retirement");
++  config.max_new_tokens = 4;
++  Tokens delivered;
++  auto handle = adopted->session.generate_async(
++      Tokens{prompt.back()}, config, [&](const b::GenerationUpdate& update) {
++        delivered.insert(
++            delivered.end(), update.tokens.begin(), update.tokens.end());
++      });
++  handle.wait();
++  require(
++      handle.finish_reason() == b::FinishReason::NewTokenLimit &&
++          delivered.size() == 4,
++      "adopted active branch executes after checkpoint-source eviction");
++  record({{"event", "eviction_survivor_ids"}, {"tokens", delivered}});
++  adopted.reset();
++  runner.shutdown();
++  require(
++      observed.eviction_checks() == 1,
++      "source retirement observed exactly once");
++  record(
++      {{"event", "capacity2_complete"},
++       {"status", "pass"},
++       {"primary_recipe", false},
++       {"entries", 2},
++       {"max_sessions", 4},
++       {"concurrency", 1},
++       {"max_bytes", 17179869184ULL}});
++}
++
++int main(int argc, char** argv) {
++  if (argc != 5) {
++    std::cerr << "usage: fixture EXPORT TOKENIZER INPUT_JSON OUTPUT\n";
++    return 2;
++  }
++  output = argv[4];
++  fs::create_directories(output);
++  try {
++    Json input;
++    std::ifstream(argv[3]) >> input;
++    require(
++        !std::getenv("ET_MUSE_DFLASH_NEAR_TIE_GAP"), "no near-tie override");
++    rt::runtime_init();
++    tokenizers::HFTokenizer tokenizer;
++    require(
++        tokenizer.load(argv[2]) == tokenizers::Error::Ok,
++        "load pinned tokenizer");
++    auto encoded = tokenizer.encode(input["prompt"].get<std::string>(), 0, 0);
++    require(encoded.ok(), "encode historical prompt");
++    Tokens prompt(encoded->begin(), encoded->end());
++    if (prompt.empty() || prompt.front() != 200000)
++      prompt.insert(prompt.begin(), 200000);
++    require(prompt.size() == 277, "original prompt is 277 tokens");
++    std::ofstream(output / "prompt-ids.json") << Json(prompt).dump() << '\n';
++    llm::MuseGlimmerBackendConfig cfg;
++    cfg.backend = "cuda";
++    cfg.model_path = std::string(argv[1]) + "/model.pte";
++    cfg.data_path = std::string(argv[1]) + "/aoti_cuda_blob.ptd";
++    cfg.pos_embed_path = std::string(argv[1]) + "/pos_embed.bin";
++    cfg.max_sessions = input.value("capacity_two_variant", false) ? 4 : 3;
++    cfg.max_session_tokens = 65536;
++    cfg.use_dflash = true;
++    cfg.dflash_n_draft = 15;
++    auto backend = DFlash::create(cfg);
++    require(backend.ok(), "production NVFP4 DFlash2 factory");
++    auto& executor = dynamic_cast<DFlash&>(*backend->executor);
++    require(executor.initialize(), "compiled full-model executor initialize");
++    cb::resume_target_observer = observe_logits;
++    if (input.value("capacity_two_variant", false)) {
++      capacity_two_checks(executor, prompt);
++      return 0;
++    }
++    auto opened = executor.open_session();
++    require(opened.has_value(), "source admitted");
++    const auto source = *opened;
++    phase = "prefill277";
++    execute(executor, source, 0, prompt, false);
++    const auto before = snapshot(executor, source, "source277");
++    require(
++        before.meta["block"] == 16 && before.meta["proposals"] == 15 &&
++            before.meta["max_context"] == 65536,
++        "pinned executor limits");
++    auto captured = clone(executor, source, 277);
++    auto after = snapshot(executor, source, "source277-after-capture");
++    const auto capture = snapshot(executor, captured, "capture277");
++    compare_clone(after, capture, 277, "capture277");
++    compare_kv(before.target, after.target, "source target unchanged", false);
++    compare_kv(before.draft, after.draft, "source draft unchanged", false);
++    require(before.hidden == after.hidden, "source hidden unchanged");
++    auto charge = executor.checkpoint_bytes(captured);
++    require(
++        charge && *charge > 0 && *charge <= 17179869184ULL,
++        "positive 16GiB checkpoint payload admission");
++    record(
++        {{"event", "checkpoint_payload_bytes"},
++         {"bytes", *charge},
++         {"budget", 17179869184ULL},
++         {"entries", 1}});
++    executor.close_session(source);
++    auto a = clone(executor, captured, 276);
++    auto source_a = snapshot(executor, captured, "capture277-after-clone-a");
++    auto sa = snapshot(executor, a, "restore276-a");
++    compare_clone(source_a, sa, 276, "restore276-a");
++    auto z = clone(executor, captured, 276);
++    auto source_b = snapshot(executor, captured, "capture277-after-clone-b");
++    auto sz = snapshot(executor, z, "restore276-b");
++    compare_clone(source_b, sz, 276, "restore276-b");
++    auto before_retirement =
++        snapshot(executor, a, "active-before-source-retirement");
++    compare_kv(
++        sa.target,
++        before_retirement.target,
++        "pool resize target history",
++        false);
++    compare_kv(
++        sa.draft, before_retirement.draft, "pool resize draft history", false);
++    executor.close_session(captured);
++    auto retired = snapshot(executor, a, "active-after-source-retirement");
++    compare_kv(
++        before_retirement.target,
++        retired.target,
++        "retirement target survival",
++        false,
++        true);
++    compare_kv(
++        before_retirement.draft,
++        retired.draft,
++        "retirement draft survival",
++        false,
++        true);
++    require(sa.hidden == retired.hidden, "retirement hidden survival");
++    executor.set_sampling(a, {}, 7);
++    executor.set_sampling(z, {}, 7);
++    phase = "samepath-a-0";
++    auto ta = execute(executor, a, 276, {prompt.back()}, true);
++    phase = "samepath-b-0";
++    auto tz = execute(executor, z, 276, {prompt.back()}, true);
++    require(ta == tz, "same-path generated IDs at first suffix");
++    Tokens all_a = ta, all_z = tz;
++    for (int cycle = 1; all_a.size() < 34 && cycle <= 34; ++cycle) {
++      auto state_a = Peer::snapshot(executor, a);
++      auto state_z = Peer::snapshot(executor, z);
++      require(
++          state_a.target.position == state_z.target.position,
++          "same-path continuation boundary");
++      phase = "samepath-a-" + std::to_string(cycle);
++      ta = execute(executor, a, state_a.target.position, {ta.back()}, true);
++      phase = "samepath-b-" + std::to_string(cycle);
++      tz = execute(executor, z, state_z.target.position, {tz.back()}, true);
++      all_a.insert(all_a.end(), ta.begin(), ta.end());
++      all_z.insert(all_z.end(), tz.begin(), tz.end());
++      require(
++          ta == tz, "same-path generated IDs cycle " + std::to_string(cycle));
++    }
++    std::ofstream(output / "same-path-generated.json")
++        << Json{{"a", all_a}, {"b", all_z}}.dump(2) << '\n';
++    phase = "pending-reset";
++    auto producer = snapshot(executor, a, "pending-producer");
++    require(
++        !producer.meta["pending"].is_null(),
++        "producer sampled feedback exists");
++    executor.close_session(z);
++    auto fresh = clone(executor, a, producer.target.position);
++    auto fresh_state = snapshot(executor, fresh, "fresh-clone");
++    compare_clone(
++        producer, fresh_state, producer.target.position, "pending reset clone");
++    executor.set_sampling(fresh, {}, 99);
++    auto stats = executor.stats();
++    execute(
++        executor,
++        fresh,
++        producer.target.position,
++        {producer.meta["pending"].get<b::Token>()},
++        true);
++    require(
++        executor.stats().pending_decode_batches == stats.pending_decode_batches,
++        "coincident suffix does not inherit pending-decode path");
++    snapshot(executor, fresh, "fresh-request-after-suffix");
++    executor.close_session(fresh);
++    executor.close_session(a);
++    cb::resume_target_observer = nullptr;
++    runner_checks(executor, prompt, tokenizer, input);
++    record(
++        {{"event", "fixture_complete"},
++         {"status", "pass"},
++         {"performance_claim", false},
++         {"untested",
++          {"multiple retained branch eviction",
++           "cold versus replay arithmetic tolerance"}}});
++    return 0;
++  } catch (const std::exception& error) {
++    record(
++        {{"event", "fixture_failure"},
++         {"error", error.what()},
++         {"phase", phase}});
++    std::cerr << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/examples/models/muse-glimmer/tests/test_finish_reason.py b/examples/models/muse-glimmer/tests/test_finish_reason.py
+new file mode 100644
+index 0000000..ea4e495
+--- /dev/null
++++ b/examples/models/muse-glimmer/tests/test_finish_reason.py
+@@ -0,0 +1,118 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# This source code is licensed under the BSD-style license found in the
++# LICENSE file in the root directory of this source tree.
++
++import json
++
++import pytest
++
++from executorch.examples.models.muse_glimmer.tests.test_atem_tool_parser import _atem
++from executorch.examples.models.muse_glimmer.tests.test_migration_contracts import (
++    client_for,
++    request,
++    response_message,
++)
++
++
++def usage(response, stream):
++    if not stream:
++        return response.json()["usage"]
++    chunks = [
++        json.loads(line[6:])
++        for line in response.text.splitlines()
++        if line.startswith("data: ") and line != "data: [DONE]"
++    ]
++    return next(chunk["usage"] for chunk in chunks if chunk.get("usage"))
++
++
++@pytest.mark.parametrize("stream", [False, True])
++@pytest.mark.parametrize(
++    "worker_finish,tokens,cap,ignore_eos,tail,expected",
++    [
++        pytest.param("length", 50, 50, False, "", "length", id="request-budget"),
++        pytest.param("length", 50, 50, True, "", "length", id="ignore-eos-budget"),
++        pytest.param("length", 50, 100, False, "", "length", id="context-budget"),
++        pytest.param(
++            "length",
++            50,
++            50,
++            True,
++            "<|eot|>ignored continuation",
++            "length",
++            id="ignored-end-marker",
++        ),
++        pytest.param("stop", 30, 50, False, "", "tool_calls", id="natural-below-cap"),
++        pytest.param("stop", 50, 50, False, "", "tool_calls", id="natural-at-cap"),
++        pytest.param(None, 30, 50, False, "", "tool_calls", id="legacy-below-cap"),
++        pytest.param(None, 50, 50, False, "", "tool_calls", id="legacy-at-cap"),
++        pytest.param(
++            "length",
++            50,
++            50,
++            False,
++            "<|eot|>",
++            "tool_calls",
++            id="server-stop-after-tool",
++        ),
++    ],
++)
++def test_complete_tool_preserves_termination_cause(
++    stream, worker_finish, tokens, cap, ignore_eos, tail, expected
++):
++    raw = " to=edit.edit<|message|>" + _atem("edit.edit", [("q", "hello")]) + tail
++    client, serving = client_for(raw, split=7)
++    serving._runtime.supports_ignore_eos = True
++    serving._stops = ["<|eot|>"]
++    serving._native_stops = ["<|eot|>", "<|end_of_text|>"]
++    serving._runtime._outputs[0].update(
++        finish_reason=worker_finish, completion_tokens=tokens
++    )
++    body = request({"properties": {"q": {"type": "string"}}}, stream)
++    body.update(max_tokens=cap, ignore_eos=ignore_eos, session_id="finish-reason")
++    if stream:
++        body["stream_options"] = {"include_usage": True}
++    response = client.post("/v1/chat/completions", json=body)
++    assert response.status_code == 200
++    message, finish = response_message(response, stream)
++    assert finish == expected
++    calls = message["tool_calls"]
++    assert len(calls) == 1
++    assert calls[0]["type"] == "function"
++    assert calls[0]["function"]["name"] == "edit"
++    assert json.loads(calls[0]["function"]["arguments"]) == {"q": "hello"}
++    assert calls[0]["id"]
++    assert not message.get("content")
++    assert not message.get("reasoning_content")
++    assert usage(response, stream)["completion_tokens"] == tokens
++
++
++@pytest.mark.parametrize("stream", [False, True])
++@pytest.mark.parametrize(
++    "worker_finish,tokens,stop,expected,content",
++    [
++        pytest.param(None, 30, None, "stop", "hello STOP hidden", id="legacy-short"),
++        pytest.param(None, 50, None, "length", "hello STOP hidden", id="legacy-cap"),
++        pytest.param("stop", 50, None, "stop", "hello STOP hidden", id="natural-cap"),
++        pytest.param("length", 50, "STOP", "stop", "hello", id="request-stop"),
++        pytest.param(None, 50, "STOP", "stop", "hello", id="legacy-request-stop"),
++    ],
++)
++def test_text_termination_preserves_stop_and_legacy_fallback(
++    stream, worker_finish, tokens, stop, expected, content
++):
++    client, serving = client_for(" to=user<|message|>hello STOP hidden", split=7)
++    serving._runtime._outputs[0].update(
++        finish_reason=worker_finish, completion_tokens=tokens
++    )
++    body = request({}, stream)
++    body.update(max_tokens=50, stop=stop)
++    if stream:
++        body["stream_options"] = {"include_usage": True}
++    response = client.post("/v1/chat/completions", json=body)
++    assert response.status_code == 200
++    message, finish = response_message(response, stream)
++    assert finish == expected
++    assert message["content"] == content
++    assert not message.get("tool_calls")
++    assert usage(response, stream)["completion_tokens"] == tokens
+diff --git a/examples/models/muse-glimmer/tests/test_serve_batching.py b/examples/models/muse-glimmer/tests/test_serve_batching.py
+index 2f345d7..31fa40b 100644
+--- a/examples/models/muse-glimmer/tests/test_serve_batching.py
++++ b/examples/models/muse-glimmer/tests/test_serve_batching.py
+@@ -303,0 +304,27 @@ def test_prefix_capture_override_reaches_worker(arguments, captures):
++@pytest.mark.parametrize("budget", [None, 0, 1, 16 << 30, (1 << 63) - 1])
++def test_prefix_byte_budget_reaches_worker(arguments, budget):
++    options = ["--prefix-cache-entries", "1"]
++    if budget is not None:
++        options += ["--prefix-cache-max-bytes", str(budget)]
++    args = serve_batching._parse_args(arguments + options)
++    expected = 0 if budget is None else budget
++    assert args.prefix_cache_max_bytes == expected
++    command = serve_batching._worker_command(args)
++    assert command.count(f"--prefix_cache_max_bytes={expected}") == 1
++
++
++@pytest.mark.parametrize("budget", ["-1", str(1 << 63), str(1 << 64)])
++def test_prefix_byte_budget_rejects_out_of_range(arguments, capsys, budget):
++    with pytest.raises(SystemExit) as error:
++        serve_batching._parse_args(arguments + ["--prefix-cache-max-bytes", budget])
++    assert error.value.code == 2
++    assert "must fit a nonnegative signed 64-bit integer" in capsys.readouterr().err
++
++
++def test_prefix_byte_budget_rejects_noninteger(arguments, capsys):
++    with pytest.raises(SystemExit) as error:
++        serve_batching._parse_args(arguments + ["--prefix-cache-max-bytes", "1.5"])
++    assert error.value.code == 2
++    assert "invalid int value" in capsys.readouterr().err
++
++
+diff --git a/extension/llm/batching/checkpoint_index.h b/extension/llm/batching/checkpoint_index.h
+new file mode 100644
+index 0000000..73a052a
+--- /dev/null
++++ b/extension/llm/batching/checkpoint_index.h
+@@ -0,0 +1,125 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ * All rights reserved.
++ *
++ * This source code is licensed under the BSD-style license found in the
++ * LICENSE file in the root directory of this source tree.
++ */
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include <executorch/extension/llm/batching/types.h>
++
++namespace executorch::extension::llm::batching {
++
++// Compressed radix index of immutable checkpoint identities. A split is only
++// an index boundary, never a new execution checkpoint. The caller must ask the
++// owning executor whether a returned partial match is actually restorable.
++// Original implementation; no SGLang source or tests are incorporated.
++class CheckpointIndex {
++ public:
++  struct Match {
++    std::uint64_t id;
++    std::size_t tokens;
++  };
++
++  void insert(const PrefixIdentity& key, std::uint64_t id) {
++    if (key.size()) {
++      insert_at(roots_, key, key.size(), id, 0);
++    }
++  }
++
++  std::vector<Match> find(const PrefixIdentity& key) const {
++    std::vector<Match> matches;
++    find_at(roots_, key, 0, matches);
++    return matches;
++  }
++
++ private:
++  struct Node {
++    PrefixIdentity key; // backing shared; edge is [parent.depth, depth)
++    std::size_t depth;
++    std::uint64_t id; // zero denotes a split without a checkpoint
++    std::vector<std::unique_ptr<Node>> children;
++  };
++  using Children = std::vector<std::unique_ptr<Node>>;
++
++  static void insert_at(
++      Children& children,
++      const PrefixIdentity& key,
++      std::size_t depth,
++      std::uint64_t id,
++      std::size_t parent) {
++    for (auto& child : children) {
++      const auto shared =
++          std::min({common_prefix(child->key, key), child->depth, depth});
++      if (shared <= parent) {
++        continue;
++      }
++      if (shared < child->depth) {
++        // Allocate the whole split before transferring ownership. Exceptions
++        // leave this tree unchanged; callers also build publication trees off
++        // to the side so failure never detaches a live checkpoint.
++        auto split = std::make_unique<Node>(Node{key, shared, 0, {}});
++        split->children.reserve(2);
++        if (shared == depth) {
++          split->id = id;
++        } else {
++          split->children.push_back(
++              std::make_unique<Node>(Node{key, depth, id, {}}));
++        }
++        split->children.push_back(std::move(child));
++        child = std::move(split);
++      } else if (depth == child->depth) {
++        child->id = id;
++      } else {
++        insert_at(child->children, key, depth, id, child->depth);
++      }
++      return;
++    }
++    children.push_back(std::make_unique<Node>(Node{key, depth, id, {}}));
++  }
++
++  static void
++  collect(const Node& node, std::size_t matched, std::vector<Match>& out) {
++    if (node.id) {
++      out.push_back({node.id, matched});
++    }
++    for (const auto& child : node.children) {
++      collect(*child, matched, out);
++    }
++  }
++
++  static void find_at(
++      const Children& children,
++      const PrefixIdentity& key,
++      std::size_t parent,
++      std::vector<Match>& out) {
++    for (const auto& child : children) {
++      const auto shared =
++          std::min(common_prefix(child->key, key), child->depth);
++      if (shared <= parent) {
++        if (parent) {
++          collect(*child, parent, out);
++        }
++        continue;
++      }
++      if (shared < child->depth || shared == key.size()) {
++        collect(*child, shared, out);
++      } else {
++        if (child->id) {
++          out.push_back({child->id, shared});
++        }
++        find_at(child->children, key, child->depth, out);
++      }
++    }
++  }
++  Children roots_;
++};
++
++} // namespace executorch::extension::llm::batching
+diff --git a/extension/llm/batching/executor.h b/extension/llm/batching/executor.h
+index 4e03fd7..0408731 100644
+--- a/extension/llm/batching/executor.h
++++ b/extension/llm/batching/executor.h
+@@ -131,0 +132,8 @@ class ET_EXPERIMENTAL Executor {
++  // Conservative immutable checkpoint payload charge after clone, including
++  // all target/draft KV capacity and owned auxiliary buffers. nullopt means
++  // unknown: a byte-bounded cache must refuse it. Called on the engine thread.
++  // Shared scratch/allocator retention is separately bounded by the backend.
++  virtual std::optional<std::size_t> checkpoint_bytes(SessionId) const {
++    return std::nullopt;
++  }
++
+diff --git a/extension/llm/batching/prefix_cache.h b/extension/llm/batching/prefix_cache.h
+index 4f1e341..fcbb999 100644
+--- a/extension/llm/batching/prefix_cache.h
++++ b/extension/llm/batching/prefix_cache.h
+@@ -25,0 +26 @@
++#include <executorch/extension/llm/batching/checkpoint_index.h>
+@@ -37,0 +39,3 @@ struct ET_EXPERIMENTAL PrefixMatch {
++  // Protect the source until adoption finishes. The returned Session itself
++  // is independent and remains valid after this lease or the cache is gone.
++  std::shared_ptr<const int> lease;
+@@ -98 +102,2 @@ class ET_EXPERIMENTAL PrefixCache {
+-        std::function<void()> on_ready = {}) {
++        std::function<void()> on_ready = {},
++        std::function<bool()> may_capture = {}) {
+@@ -104 +109,3 @@ class ET_EXPERIMENTAL PrefixCache {
+-              on_ready = std::move(on_ready)](const GenerationUpdate& update) {
++              on_ready = std::move(on_ready),
++              may_capture =
++                  std::move(may_capture)](const GenerationUpdate& update) {
+@@ -110,2 +117,4 @@ class ET_EXPERIMENTAL PrefixCache {
+-            state->snapshot = state->request_clone(
+-                static_cast<Position>(state->tokens.size()));
++            if (!may_capture || may_capture()) {
++              state->snapshot = state->request_clone(
++                  static_cast<Position>(state->tokens.size()));
++            }
+@@ -184 +193 @@ class ET_EXPERIMENTAL PrefixCache {
+-    bool collect() {
++    bool collect(const std::function<bool()>& may_publish = {}) {
+@@ -194 +203,2 @@ class ET_EXPERIMENTAL PrefixCache {
+-        if (!snapshot) {
++        if (!snapshot || (may_publish && !may_publish()) ||
++            state->generation != cache_->generation_) {
+@@ -197,0 +208 @@ class ET_EXPERIMENTAL PrefixCache {
++        prefix.namespace_id = state->tokens.namespace_id;
+@@ -230,0 +242 @@ class ET_EXPERIMENTAL PrefixCache {
++      std::uint64_t generation = 0;
+@@ -253 +265,2 @@ class ET_EXPERIMENTAL PrefixCache {
+-      RetentionPolicy retention_policy = {})
++      RetentionPolicy retention_policy = {},
++      std::size_t max_bytes = 0)
+@@ -254,0 +268 @@ class ET_EXPERIMENTAL PrefixCache {
++        max_bytes_(max_bytes),
+@@ -293,0 +308 @@ class ET_EXPERIMENTAL PrefixCache {
++      capture.state_->generation = generation_;
+@@ -303 +318 @@ class ET_EXPERIMENTAL PrefixCache {
+-  // Duplicate keys refresh recency and metadata, keeping the existing snapshot.
++  // Duplicate keys refresh recency, keeping the existing payload and metadata.
+@@ -322,4 +336,0 @@ class ET_EXPERIMENTAL PrefixCache {
+-    if (touch_identity(tokens)) {
+-      entries_.front().metadata = std::move(metadata);
+-      return true;
+-    }
+@@ -329,6 +340,15 @@ class ET_EXPERIMENTAL PrefixCache {
+-      auto victim = entries_.end();
+-      if (entries_.size() == max_entries_) {
+-        Entries entries;
+-        entries.reserve(entries_.size());
+-        for (const auto& entry : entries_) {
+-          entries.push_back(EntryView{entry.tokens, entry.metadata});
++      // Charge full-capacity private KV, hidden buffers and retained token
++      // backing. Unknown backend charges cannot enter a finite byte budget.
++      const auto device = snapshot.checkpoint_bytes();
++      if (max_bytes_ && !device) {
++        return false;
++      }
++      std::size_t bytes = device.value_or(0);
++      for (const auto& span : tokens.spans) {
++        if (const auto* text = std::get_if<TokenSpan>(&span)) {
++          const auto n = text->tokens->capacity();
++          if (n > (std::numeric_limits<std::size_t>::max() - bytes) /
++                  sizeof(Token)) {
++            return false;
++          }
++          bytes += n * sizeof(Token);
+@@ -336,8 +356,22 @@ class ET_EXPERIMENTAL PrefixCache {
+-        std::optional<std::size_t> index;
+-#if ET_HAS_EXCEPTIONS
+-        try {
+-#endif
+-          index = retention_policy_(EntryView{tokens, metadata}, entries);
+-#if ET_HAS_EXCEPTIONS
+-        } catch (...) {
+-          return false;
++      }
++      if ((max_bytes_ && bytes > max_bytes_) ||
++          next_entry_id_ == std::numeric_limits<std::uint64_t>::max()) {
++        return false;
++      }
++      // Keep a duplicate payload and its provenance together. Never attach
++      // new metadata to another producer's numerical checkpoint.
++      if (touch_identity(tokens)) {
++        return true;
++      }
++      std::vector<std::list<Entry>::iterator> victims;
++      auto remaining = bytes_;
++      while (entries_.size() - victims.size() >= max_entries_ ||
++             (max_bytes_ && remaining > max_bytes_ - bytes)) {
++        Entries eligible;
++        std::vector<std::list<Entry>::iterator> positions;
++        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
++          if (it->lease.use_count() == 1 &&
++              std::find(victims.begin(), victims.end(), it) == victims.end()) {
++            eligible.push_back(EntryView{it->tokens, it->metadata});
++            positions.push_back(it);
++          }
+@@ -345,2 +379,3 @@ class ET_EXPERIMENTAL PrefixCache {
+-#endif
+-        if (!index || *index >= entries_.size()) {
++        const auto index =
++            retention_policy_(EntryView{tokens, metadata}, eligible);
++        if (!index || *index >= positions.size()) {
+@@ -349 +384,14 @@ class ET_EXPERIMENTAL PrefixCache {
+-        victim = std::prev(entries_.end(), entries_.size() - *index);
++        victims.push_back(positions[*index]);
++        remaining -= positions[*index]->bytes;
++      }
++      if (bytes > std::numeric_limits<std::size_t>::max() - remaining) {
++        return false;
++      }
++      // Rebuild the small owner index before publishing or evicting anything.
++      // No live ownership or index state changes on allocation failure.
++      CheckpointIndex index;
++      index.insert(tokens, next_entry_id_);
++      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
++        if (std::find(victims.begin(), victims.end(), it) == victims.end()) {
++          index.insert(it->tokens, it->id);
++        }
+@@ -352,2 +400,10 @@ class ET_EXPERIMENTAL PrefixCache {
+-          tokens, std::move(snapshot), std::move(metadata), next_entry_id_++});
+-      if (victim != entries_.end()) {
++          tokens,
++          std::move(snapshot),
++          std::move(metadata),
++          next_entry_id_,
++          bytes,
++          std::make_shared<const int>(0)});
++      index_ = std::move(index);
++      bytes_ = remaining + bytes;
++      ++next_entry_id_;
++      for (auto victim : victims) {
+@@ -358 +414,2 @@ class ET_EXPERIMENTAL PrefixCache {
+-    } catch (const std::bad_alloc&) {
++    } catch (...) {
++      // Optional cache publication, including policy/allocation failure.
+@@ -417,0 +475 @@ class ET_EXPERIMENTAL PrefixCache {
++      const auto matches = index_.find(request);
+@@ -420,2 +478,8 @@ class ET_EXPERIMENTAL PrefixCache {
+-        const auto matched =
+-            std::min(common_prefix(it->tokens, request), request.size() - 1);
++        const auto indexed = std::find_if(
++            matches.begin(), matches.end(), [&](const auto& match) {
++              return match.id == it->id;
++            });
++        if (indexed == matches.end()) {
++          continue;
++        }
++        const auto matched = std::min(indexed->tokens, request.size() - 1);
+@@ -451 +515,4 @@ class ET_EXPERIMENTAL PrefixCache {
+-            std::move(*session), candidate.matched, candidate.entry->id}};
++            std::move(*session),
++            candidate.matched,
++            candidate.entry->id,
++            candidate.entry->lease}};
+@@ -473,0 +541,2 @@ class ET_EXPERIMENTAL PrefixCache {
++    ++generation_; // reject late captures from the prior cache epoch
++    index_ = CheckpointIndex{};
+@@ -474,0 +544,5 @@ class ET_EXPERIMENTAL PrefixCache {
++    bytes_ = 0;
++  }
++
++  std::size_t bytes() const {
++    return bytes_;
+@@ -501,0 +576,2 @@ class ET_EXPERIMENTAL PrefixCache {
++    std::size_t bytes;
++    std::shared_ptr<const int> lease;
+@@ -504,0 +581,4 @@ class ET_EXPERIMENTAL PrefixCache {
++  const std::size_t max_bytes_;
++  std::size_t bytes_ = 0;
++  std::uint64_t generation_ = 1;
++  CheckpointIndex index_;
+diff --git a/extension/llm/batching/runner.cpp b/extension/llm/batching/runner.cpp
+index c999102..3f52782 100644
+--- a/extension/llm/batching/runner.cpp
++++ b/extension/llm/batching/runner.cpp
+@@ -75,0 +76 @@ struct SessionStatus {
++  std::optional<std::size_t> checkpoint_bytes;
+@@ -620,0 +622,4 @@ Position Session::position() const noexcept {
++std::optional<std::size_t> Session::checkpoint_bytes() const noexcept {
++  return state_ ? state_->status->checkpoint_bytes : std::nullopt;
++}
++
+@@ -1002,0 +1008 @@ bool RunnerImpl::process_command_(CloneCommand command) {
++          status->checkpoint_bytes = executor_.checkpoint_bytes(*sid);
+diff --git a/extension/llm/batching/runner.h b/extension/llm/batching/runner.h
+index 2e3904e..c4a048b 100644
+--- a/extension/llm/batching/runner.h
++++ b/extension/llm/batching/runner.h
+@@ -210,0 +211,4 @@ class ET_EXPERIMENTAL Session {
++  // Fixed charge recorded at clone publication; only meaningful for an idle
++  // checkpoint. A subsequently generated writable branch may grow.
++  std::optional<std::size_t> checkpoint_bytes() const noexcept;
++
+diff --git a/extension/llm/batching/targets.bzl b/extension/llm/batching/targets.bzl
+index b0aa460..86c3348 100644
+--- a/extension/llm/batching/targets.bzl
++++ b/extension/llm/batching/targets.bzl
+@@ -21,0 +22 @@ def define_common_targets():
++            "checkpoint_index.h",
+diff --git a/extension/llm/batching/test/CMakeLists.txt b/extension/llm/batching/test/CMakeLists.txt
+index 3913bc8..ba0afc6 100644
+--- a/extension/llm/batching/test/CMakeLists.txt
++++ b/extension/llm/batching/test/CMakeLists.txt
+@@ -13 +13 @@ include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
+-set(_test_srcs scheduler_test.cpp runner_test.cpp prefix_cache_test.cpp
++set(_test_srcs scheduler_test.cpp runner_test.cpp prefix_cache_test.cpp checkpoint_index_test.cpp
+diff --git a/extension/llm/batching/test/checkpoint_index_test.cpp b/extension/llm/batching/test/checkpoint_index_test.cpp
+new file mode 100644
+index 0000000..f2fdad2
+--- /dev/null
++++ b/extension/llm/batching/test/checkpoint_index_test.cpp
+@@ -0,0 +1,83 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ * All rights reserved.
++ * This source code is licensed under the BSD-style license found in the
++ * LICENSE file in the root directory of this source tree.
++ */
++#include <executorch/extension/llm/batching/checkpoint_index.h>
++#include <gtest/gtest.h>
++#include <map>
++#include <random>
++
++using namespace executorch::extension::llm::batching;
++
++namespace {
++PrefixIdentity key(std::vector<Token> tokens, std::uint64_t ns = 0) {
++  auto result = token_identity(
++      std::make_shared<const std::vector<Token>>(std::move(tokens)));
++  result.namespace_id = ns;
++  return result;
++}
++std::map<std::uint64_t, std::size_t> matches(
++    const CheckpointIndex& index,
++    const PrefixIdentity& query) {
++  std::map<std::uint64_t, std::size_t> result;
++  for (const auto& match : index.find(query)) {
++    EXPECT_TRUE(result.emplace(match.id, match.tokens).second);
++  }
++  return result;
++}
++} // namespace
++
++TEST(CheckpointIndex, SplitsAreNotCheckpointsAndKeepAncestorAlternatives) {
++  CheckpointIndex index;
++  index.insert(key({1, 2, 3, 4}), 1);
++  index.insert(key({1, 2, 7}), 2);
++  EXPECT_EQ(
++      matches(index, key({1, 2, 9})),
++      (std::map<std::uint64_t, std::size_t>{{1, 2}, {2, 2}}));
++  index.insert(key({1, 2}), 3);
++  index.insert(key({1, 2, 3, 4, 5}), 4);
++  EXPECT_EQ(
++      matches(index, key({1, 2, 3, 4, 8})),
++      (std::map<std::uint64_t, std::size_t>{{1, 4}, {2, 2}, {3, 2}, {4, 4}}));
++  EXPECT_TRUE(matches(index, key({9})).empty());
++  EXPECT_TRUE(matches(index, key({1, 2, 3}, 42)).empty());
++  index.insert(key({1, 2, 3}, 42), 5);
++  EXPECT_EQ(
++      matches(index, key({1, 2, 3}, 42)),
++      (std::map<std::uint64_t, std::size_t>{{5, 3}}));
++}
++
++TEST(CheckpointIndex, SeededBranchedHistoriesMatchIndependentLinearOracle) {
++  std::mt19937 random(17);
++  CheckpointIndex index;
++  std::map<std::vector<Token>, std::uint64_t> ids;
++  for (std::uint64_t id = 1; id <= 300; ++id) {
++    std::vector<Token> tokens;
++    const auto length = 1 + random() % 25;
++    for (std::size_t i = 0; i < length; ++i) {
++      tokens.push_back(random() % 4);
++    }
++    ids[tokens] = id;
++    index.insert(key(tokens), id);
++    for (int query_id = 0; query_id < 3; ++query_id) {
++      std::vector<Token> query;
++      const auto n = 1 + random() % 30;
++      for (std::size_t i = 0; i < n; ++i) {
++        query.push_back(random() % 4);
++      }
++      std::map<std::uint64_t, std::size_t> expected;
++      for (const auto& [stored, stored_id] : ids) {
++        std::size_t prefix = 0;
++        while (prefix < stored.size() && prefix < query.size() &&
++               stored[prefix] == query[prefix]) {
++          ++prefix;
++        }
++        if (prefix)
++          expected[stored_id] = prefix;
++      }
++      EXPECT_EQ(matches(index, key(query)), expected);
++    }
++  }
++}
+diff --git a/extension/llm/batching/test/prefix_cache_test.cpp b/extension/llm/batching/test/prefix_cache_test.cpp
+index 95a9469..17d1998 100644
+--- a/extension/llm/batching/test/prefix_cache_test.cpp
++++ b/extension/llm/batching/test/prefix_cache_test.cpp
+@@ -91,0 +92,7 @@ class HistoryExecutor final : public Executor {
++  std::optional<std::size_t> checkpoint_bytes(SessionId) const override {
++    const auto charge = charged_bytes.load();
++    return charge == std::numeric_limits<std::size_t>::max()
++        ? std::nullopt
++        : std::optional<std::size_t>(charge);
++  }
++
+@@ -153,0 +161 @@ class HistoryExecutor final : public Executor {
++  std::atomic<std::size_t> charged_bytes{64};
+@@ -701 +709 @@ TEST_F(PrefixCacheTest, CustomMetadataPolicyCanProtectAnAnchor) {
+-TEST_F(PrefixCacheTest, DuplicateRefreshesMetadataAndReleasesPreviousHints) {
++TEST_F(PrefixCacheTest, DuplicateKeepsPayloadAndProvenanceTogether) {
+@@ -710 +718 @@ TEST_F(PrefixCacheTest, DuplicateRefreshesMetadataAndReleasesPreviousHints) {
+-    EXPECT_EQ(entries.front().metadata, current.lock());
++    EXPECT_EQ(entries.front().metadata, old.lock());
+@@ -716,2 +724,2 @@ TEST_F(PrefixCacheTest, DuplicateRefreshesMetadataAndReleasesPreviousHints) {
+-  EXPECT_TRUE(old.expired());
+-  EXPECT_FALSE(current.expired());
++  EXPECT_FALSE(old.expired());
++  EXPECT_TRUE(current.expired());
+@@ -865,0 +874,2 @@ TEST_F(PrefixCacheTest, BranchesSurviveSourceClosureAndSnapshotEviction) {
++  left->lease.reset(); // branch adoption releases the source pin
++  right->lease.reset();
+@@ -926,0 +937,2 @@ TEST_F(PrefixCacheTest, FindRefreshesLruOnlyAfterTouch) {
++    match->lease
++        .reset(); // adoption complete; independent branch remains usable
+@@ -1637,0 +1650,91 @@ TEST_F(
++
++TEST_F(PrefixCacheTest, ByteBudgetAndActiveLeaseAreTransactional) {
++  // Each checkpoint charges 64 bytes of execution state plus 16 token bytes.
++  PrefixCache cache(8, {}, 160);
++  ASSERT_TRUE(cache.insert({1, 2}, snapshot({1, 2})));
++  ASSERT_TRUE(cache.insert({3, 4}, snapshot({3, 4})));
++  EXPECT_EQ(cache.bytes(), 160u);
++  auto first = cache.lookup({1, 2, 9});
++  auto second = cache.lookup({3, 4, 9});
++  ASSERT_TRUE(first && second);
++  EXPECT_FALSE(cache.insert({5, 6}, snapshot({5, 6})));
++  EXPECT_EQ(cache.size(), 2u);
++  EXPECT_EQ(cache.bytes(), 160u);
++  first->lease.reset();
++  ASSERT_TRUE(cache.insert({5, 6}, snapshot({5, 6})));
++  EXPECT_FALSE(cache.lookup({1, 2, 9}));
++  expect_cold_match(*first, {1, 2, 9});
++  expect_cold_match(*second, {3, 4, 9});
++  cache.clear();
++  EXPECT_EQ(cache.bytes(), 0u);
++}
++
++TEST_F(PrefixCacheTest, UnknownAndOversizedChargesNeverEvictValidState) {
++  PrefixCache cache(2, {}, 80);
++  ASSERT_TRUE(cache.insert({1, 2}, snapshot({1, 2})));
++  executor.charged_bytes = std::numeric_limits<std::size_t>::max();
++  EXPECT_FALSE(cache.insert({3, 4}, snapshot({3, 4})));
++  executor.charged_bytes = 81;
++  EXPECT_FALSE(cache.insert({3, 4}, snapshot({3, 4})));
++  ASSERT_TRUE(cache.lookup({1, 2, 9}));
++  EXPECT_EQ(cache.bytes(), 80u);
++}
++
++TEST_F(PrefixCacheTest, LateCancelledAndStaleEpochCapturesAreDiscarded) {
++  for (bool cancelled : {false, true}) {
++    PrefixCache cache(2);
++    auto source = open();
++    generate(source, {1, 2, 3}, 1);
++    auto capture = cache.capture_prompt(source, {1, 2, 3});
++    ASSERT_TRUE(capture.capture_at(3));
++    if (!cancelled)
++      cache.clear();
++    EXPECT_FALSE(capture.collect([&] { return !cancelled; }));
++    EXPECT_EQ(cache.size(), 0u);
++    // The next generation/epoch remains usable.
++    auto next = cache.capture_prompt(source, {1, 2, 3});
++    ASSERT_TRUE(next.capture_at(3));
++    EXPECT_TRUE(next.collect());
++  }
++}
++
++TEST_F(PrefixCacheTest, CaptureAndLookupPreserveNamespace) {
++  PrefixCache cache(2);
++  auto source = open();
++  generate(source, {1, 2, 3}, 1);
++  auto identity =
++      token_identity(std::make_shared<const Tokens>(Tokens{1, 2, 3}));
++  identity.namespace_id = 7;
++  auto capture = cache.capture_identity(source, identity);
++  ASSERT_TRUE(capture.capture_at(3));
++  ASSERT_TRUE(capture.collect());
++  EXPECT_FALSE(cache.lookup({1, 2, 3, 4}));
++  auto query =
++      token_identity(std::make_shared<const Tokens>(Tokens{1, 2, 3, 4}));
++  query.namespace_id = 7;
++  auto match = cache.lookup_identity(query);
++  ASSERT_TRUE(match);
++  EXPECT_EQ(match->matched_tokens, 3u);
++}
++
++TEST_F(PrefixCacheTest, CancelledCaptureAdmissionStillDeliversGeneration) {
++  PrefixCache cache(1);
++  auto source = open();
++  auto capture = cache.capture_prompt(source, {1, 2, 3});
++  std::size_t delivered = 0;
++  int notified = 0;
++  GenConfig config;
++  config.max_new_tokens = 1;
++  auto handle = source.generate_async(
++      Tokens{1, 2, 3},
++      config,
++      capture.wrap(
++          [&](const auto& update) { delivered += update.tokens.size(); },
++          [&] { ++notified; },
++          [] { return false; }));
++  handle.wait();
++  EXPECT_EQ(delivered, 1u);
++  EXPECT_EQ(notified, 1);
++  EXPECT_TRUE(executor.clones().empty());
++  EXPECT_FALSE(capture.collect());
++}
+diff --git a/extension/llm/batching/test/targets.bzl b/extension/llm/batching/test/targets.bzl
+index dc977fd..0d9357b 100644
+--- a/extension/llm/batching/test/targets.bzl
++++ b/extension/llm/batching/test/targets.bzl
+@@ -7,0 +8 @@ def define_common_targets():
++            "checkpoint_index_test.cpp",
+diff --git a/extension/llm/batching/types.h b/extension/llm/batching/types.h
+index 7a5d30f..f167fa4 100644
+--- a/extension/llm/batching/types.h
++++ b/extension/llm/batching/types.h
+@@ -67,0 +68,3 @@ struct ET_EXPERIMENTAL PrefixIdentity {
++  // Reuse domain supplied by the preparer; zero is the runtime-local domain.
++  // Different tenants/export identities must never share a domain.
++  std::uint64_t namespace_id = 0;
+@@ -106 +109 @@ ET_EXPERIMENTAL inline std::size_t common_prefix(
+-  if (!a.size() || !b.size()) {
++  if (a.namespace_id != b.namespace_id || !a.size() || !b.size()) {
+diff --git a/extension/llm/cache/sequence_cache.h b/extension/llm/cache/sequence_cache.h
+index eeea8e0..826798b 100644
+--- a/extension/llm/cache/sequence_cache.h
++++ b/extension/llm/cache/sequence_cache.h
+@@ -196,0 +197,5 @@ class ET_EXPERIMENTAL SequenceCache : public Cache,
++#ifdef ET_CUDA_RESUME_OBSERVATION
++  int observed_written_high_water() const {
++    return written_;
++  }
++#endif
+diff --git a/extension/llm/cache/test/sequence_clone_attention_test.cpp b/extension/llm/cache/test/sequence_clone_attention_test.cpp
+index 1f8dff9..9f992fb 100644
+--- a/extension/llm/cache/test/sequence_clone_attention_test.cpp
++++ b/extension/llm/cache/test/sequence_clone_attention_test.cpp
+@@ -8,0 +9 @@
++#include <executorch/extension/llm/batching/executor_utils.h>
+@@ -452,0 +454,37 @@ TEST(CellCloneTest, SourceIdReuseDoesNotChangeClone) {
++#if ET_HAS_EXCEPTIONS
++TEST(CellCloneTest, TargetDraftGuardsRollbackEveryAcquisitionBoundary) {
++  using executorch::extension::llm::batching::SequenceGuard;
++  for (int fail_after : {1, 2}) {
++    CellCache target(kAttentionGeometry, attention_config(1));
++    CellCache draft(kAttentionGeometry, attention_config(1));
++    const auto original_target = target.seq_new();
++    const auto original_draft = draft.seq_new();
++    ASSERT_TRUE(original_target && original_draft);
++    append_cells(target, *original_target, 4);
++    append_cells(draft, *original_draft, 3);
++    const auto target_free = target.free_cells();
++    const auto draft_free = draft.free_cells();
++    int32_t copied_target = -1, copied_draft = -1;
++    try {
++      copied_target = *target.seq_clone(*original_target, 4);
++      SequenceGuard target_owner(target, copied_target);
++      if (fail_after == 1)
++        throw std::bad_alloc();
++      copied_draft = *draft.seq_clone(*original_draft, 3);
++      SequenceGuard draft_owner(draft, copied_draft);
++      // An auxiliary-buffer or session-table allocation fails after both KV
++      // owners exist, before publication transfers either of them.
++      throw std::bad_alloc();
++    } catch (const std::bad_alloc&) {
++    }
++    EXPECT_FALSE(target.seq_rm(copied_target));
++    if (copied_draft >= 0)
++      EXPECT_FALSE(draft.seq_rm(copied_draft));
++    EXPECT_EQ(target.pos(*original_target), 4);
++    EXPECT_EQ(draft.pos(*original_draft), 3);
++    EXPECT_EQ(target.free_cells(), target_free);
++    EXPECT_EQ(draft.free_cells(), draft_free);
++  }
++}
++#endif
++
+diff --git a/extension/llm/serving/serving_runtime.cpp b/extension/llm/serving/serving_runtime.cpp
+index 824a709..956072f 100644
+--- a/extension/llm/serving/serving_runtime.cpp
++++ b/extension/llm/serving/serving_runtime.cpp
+@@ -291 +291,2 @@ struct ServingRuntime::Impl {
+-            config.prefix_cache_retention) {
++            config.prefix_cache_retention,
++            config.prefix_cache_max_bytes) {
+@@ -1235,0 +1237,2 @@ struct ServingRuntime::Impl {
++        // An already admitted, independently owned prompt survives producer
++        // cancellation. New captures check cancellation before queuing.
+@@ -1480 +1483,3 @@ struct ServingRuntime::Impl {
+-              callback, [this, request] { enqueue_capture(request); });
++              callback,
++              [this, request] { enqueue_capture(request); },
++              [request] { return !request->cancelled.load(); });
+diff --git a/extension/llm/serving/serving_runtime.h b/extension/llm/serving/serving_runtime.h
+index 17daa2b..df31056 100644
+--- a/extension/llm/serving/serving_runtime.h
++++ b/extension/llm/serving/serving_runtime.h
+@@ -65,0 +66,3 @@ struct ET_EXPERIMENTAL ServingRuntimeConfig {
++  // Persistent checkpoint payload budget. Zero keeps legacy count-only
++  // admission. CUDA sequence checkpoints report full-capacity KV charges.
++  std::size_t prefix_cache_max_bytes = 0;
+diff --git a/extension/llm/serving/test/prefix_reuse_test.cpp b/extension/llm/serving/test/prefix_reuse_test.cpp
+index 7642031..4d026c5 100644
+--- a/extension/llm/serving/test/prefix_reuse_test.cpp
++++ b/extension/llm/serving/test/prefix_reuse_test.cpp
+@@ -221,0 +222,3 @@ class Executor : public batching::testing::FakeExecutor {
++  std::optional<std::size_t> checkpoint_bytes(SessionId) const override {
++    return 64; // bounded execution payload for this CPU executor
++  }
+@@ -1176,0 +1180,21 @@ INSTANTIATE_TEST_SUITE_P(
++TEST_F(PrefixReuseTest, ByteBudgetBoundsPublicationAcrossIndependentRequests) {
++  config.max_sessions = 1;
++  config.prefix_cache_capacity = 2;
++  config.prefix_cache_max_bytes = 80; // 64 execution + two uint64 token IDs
++  start();
++  submit(output(), {1, 2}, std::nullopt).wait();
++  submit(output(), {3, 4}, std::nullopt).wait();
++  auto warm = output();
++  submit(warm, {3, 4, 5}, std::nullopt).wait();
++  ASSERT_TRUE(warm->terminal);
++  ASSERT_FALSE(warm->terminal->error);
++  EXPECT_EQ(warm->terminal->stats.reused_prompt_tokens, 2u);
++  // The longer incoming snapshot exceeds the budget, preserving {3,4}.
++  auto still_warm = output();
++  submit(still_warm, {3, 4, 6}, std::nullopt).wait();
++  EXPECT_EQ(still_warm->terminal->stats.reused_prompt_tokens, 2u);
++  auto evicted = output();
++  submit(evicted, {1, 2}, std::nullopt).wait();
++  EXPECT_EQ(evicted->terminal->stats.reused_prompt_tokens, 0u);
++}
++

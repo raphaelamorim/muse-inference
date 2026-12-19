@@ -112,7 +112,9 @@ The launcher refuses a vision package whose recorded source differs from the mod
 
 CUDA builds on Linux require Git, Make, the CUDA 13.2 toolkit, and a C++ toolchain with a GCC 12+ runtime. For a ROCm build, see [Building from source](docs/rocm.md#building-from-source).
 
-For Linux ARM64 on DGX Spark (GB10), see the [source build guide](docs/gb10.md).
+For Linux ARM64 on DGX Spark (GB10), see the [source build guide](docs/gb10.md). Experimental native radix checkpoints,
+byte-budget configuration and qualification limits are described in the
+[native checkpoint guide](docs/native-checkpoint-build.md).
 
 On macOS, set up Xcode with the Metal toolchain:
 
